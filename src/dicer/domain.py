@@ -252,10 +252,9 @@ class FixedPointColumn(FinitePrecisionMixin, ContinuousColumn):
     atol: float = 1e-8
 
     def __init__(self, digits, lower_bound=-np.inf, upper_bound=np.inf):
+        # Negative digits are allowed: -1 means multiples of 10, -2 of 100, ...
         if digits % 1 != 0:
             raise ValueError('digits must be an integer.')
-        if digits < 0:
-            raise ValueError('digits must be nonnegative.')
         super().__init__(lower_bound, upper_bound)
         self.decimals = int(digits)
 
@@ -275,6 +274,10 @@ class FixedPointColumn(FinitePrecisionMixin, ContinuousColumn):
     def validate(self, values) -> None:
         super().validate(values)
         if not self.check_decimals(np.asarray(values)):
+            if self.decimals < 0:
+                raise ValueError(
+                    f'Values must be multiples of {10 ** -self.decimals}.'
+                )
             raise ValueError(
                 f'Values must have at most {self.decimals} decimal places.'
             )
