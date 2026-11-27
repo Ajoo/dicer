@@ -7,12 +7,51 @@ from typing import ClassVar, Hashable, Protocol
 
 import numpy as np
 import pandas as pd
+from pandas.api.extensions import ExtensionDtype
+
+
+def _is_missing_scalar(value) -> bool:
+    """Return whether one scalar is a pandas-style missing value."""
+    result = pd.isna(value)
+    if not isinstance(result, (bool, np.bool_)):
+        raise TypeError('missing_value must be a scalar.')
+    return bool(result)
+
+
+def missing_values_equal(left, right) -> bool:
+    """Compare scalar markers using pandas' missing-value semantics."""
+    left_is_missing = _is_missing_scalar(left)
+    right_is_missing = _is_missing_scalar(right)
+    if left_is_missing or right_is_missing:
+        return left_is_missing and right_is_missing
+
+    try:
+        equal = left == right
+    except (TypeError, ValueError):
+        return False
+    if equal is pd.NA or not isinstance(equal, (bool, np.bool_)):
+        return False
+    return bool(equal)
+
+
+def _is_pandas_nullable_dtype(dtype) -> bool:
+    """Whether *dtype* makes pandas' explicit nullable-type statement."""
+    if not isinstance(dtype, ExtensionDtype):
+        return False
+    return bool(
+        isinstance(dtype, pd.CategoricalDtype)
+        or pd.api.types.is_integer_dtype(dtype)
+        or pd.api.types.is_float_dtype(dtype)
+        or pd.api.types.is_bool_dtype(dtype)
+        or pd.api.types.is_string_dtype(dtype)
+    )
 
 class Column:
     cardinality: int # -1 if continuous
     ordered: ClassVar[bool]
     dtype = None
     event_shape: ClassVar[tuple[int, ...]] = ()
+    is_nullable: ClassVar[bool] = False
 
     @property
     def event_size(self):
@@ -34,20 +73,206 @@ class Column:
 
     @staticmethod
     def from_dtype(dtype: np.dtype):
+        nullable = _is_pandas_nullable_dtype(dtype)
+        value_domain = Column._from_nonnullable_dtype(dtype)
+        if nullable:
+            return NullableColumn(value_domain, dtype.na_value)
+        return value_domain
+
+    @staticmethod
+    def _from_nonnullable_dtype(dtype):
         if isinstance(dtype, pd.CategoricalDtype):
             return PandasCategoricalColumn.from_dtype(dtype)
         elif isinstance(dtype, pd.StringDtype):
-            # pandas >= 3 stores text as a StringDtype by default; NumPy
-            # cannot interpret it, so treat it like an object column.
             return GenericColumn.from_dtype(dtype)
-        elif np.issubdtype(dtype, np.integer):
-            return IntegerColumn.from_dtype(dtype)
-        elif np.issubdtype(dtype, np.floating):
+
+        logical_dtype = getattr(dtype, 'numpy_dtype', dtype)
+        if pd.api.types.is_integer_dtype(dtype):
+            value_domain = IntegerColumn.from_dtype(logical_dtype)
+            value_domain.dtype = dtype
+            return value_domain
+        elif pd.api.types.is_float_dtype(dtype):
             return ContinuousColumn.from_dtype(dtype)
-        elif np.issubdtype(dtype, np.complexfloating):
+        elif pd.api.types.is_complex_dtype(dtype):
             raise NotImplementedError
         else:
             return GenericColumn.from_dtype(dtype)
+
+    @staticmethod
+    def from_series(series):
+        """Infer the weakest domain justified by a one-dimensional series."""
+        if not hasattr(series, 'dtype'):
+            series = np.asarray(series)
+        dtype = series.dtype
+        column = Column.from_dtype(dtype)
+        if isinstance(column, NullableColumn):
+            return column
+
+        if (
+            not isinstance(dtype, ExtensionDtype)
+            and pd.api.types.is_float_dtype(dtype)
+            and np.any(pd.isna(series))
+        ):
+            return NullableColumn(column, np.nan)
+        return column
+
+
+class NullableColumn(Column):
+    """A scalar value domain plus one distinguished missing element."""
+
+    is_nullable: ClassVar[bool] = True
+
+    def __init__(self, value_domain: Column, missing_value):
+        if isinstance(value_domain, NullableColumn):
+            raise TypeError('value_domain must not itself be nullable.')
+        if value_domain.event_size != 1:
+            raise NotImplementedError(
+                'Nullable structured columns are not supported.'
+            )
+        _is_missing_scalar(missing_value)
+        self.value_domain = value_domain
+        self.missing_value = missing_value
+        self.dtype = value_domain.dtype
+
+        if getattr(value_domain, 'finite', False):
+            try:
+                index = np.asarray(value_domain.index(missing_value))
+            except (TypeError, ValueError):
+                index = np.asarray(-1)
+            if np.any(index >= 0):
+                raise ValueError(
+                    'missing_value must not also belong to the finite '
+                    'value_domain.'
+                )
+
+    @property
+    def ordered(self):
+        return getattr(self.value_domain, 'ordered', False)
+
+    @property
+    def is_ordered(self):
+        return getattr(self.value_domain, 'is_ordered', False)
+
+    @property
+    def is_continuous(self):
+        return getattr(self.value_domain, 'is_continuous', False)
+
+    @property
+    def is_bounded(self):
+        return getattr(self.value_domain, 'is_bounded', False)
+
+    @property
+    def is_bounded_left(self):
+        return getattr(self.value_domain, 'is_bounded_left', False)
+
+    @property
+    def is_bounded_right(self):
+        return getattr(self.value_domain, 'is_bounded_right', False)
+
+    @property
+    def decimals(self):
+        return self.value_domain.decimals
+
+    @property
+    def cardinality(self):
+        if not getattr(self.value_domain, 'finite', False):
+            return -1
+        return self.value_domain.cardinality + 1
+
+    @property
+    def finite(self):
+        return bool(getattr(self.value_domain, 'finite', False))
+
+    @property
+    def is_finite(self):
+        return self.finite
+
+    def check_dtype(self, dtype):
+        return self.value_domain.check_dtype(dtype)
+
+    def is_missing(self, values):
+        """Return a Boolean mask for this domain's missing element."""
+        if pd.isna(self.missing_value):
+            return np.asarray(pd.isna(values), dtype=bool)
+
+        return (
+            pd.Series(values, copy=False)
+            .eq(self.missing_value)
+            .fillna(False)
+            .to_numpy(dtype=bool)
+        )
+
+    def validate(self, values) -> None:
+        values = pd.Series(values, copy=False)
+        missing = self.is_missing(values)
+        observed = values.iloc[np.flatnonzero(~missing)]
+        if not observed.empty:
+            self.value_domain.validate(observed)
+
+    def with_value_domain(self, value_domain):
+        return NullableColumn(value_domain, self.missing_value)
+
+    def with_new_bounds(self, lower_bound=None, upper_bound=None):
+        return self.with_value_domain(self.value_domain.with_new_bounds(
+            lower_bound=lower_bound,
+            upper_bound=upper_bound,
+        ))
+
+    @property
+    def values(self):
+        if not self.finite:
+            raise AttributeError('An infinite nullable domain has no enumeration.')
+        values = np.empty(self.cardinality, dtype=object)
+        values[:-1] = np.asarray(self.value_domain.values, dtype=object)
+        values[-1] = self.missing_value
+        return values
+
+    def index(self, values, last=False):
+        if not self.finite:
+            raise ValueError('Cannot index a nullable domain with infinite support.')
+        if last:
+            raise ValueError('A nullable domain has no predecessor index.')
+
+        scalar = np.isscalar(values) or values is pd.NA
+        series = pd.Series([values] if scalar else values, copy=False)
+        missing = self.is_missing(series)
+        indexes = np.full(len(series), self.value_domain.cardinality, dtype=np.intp)
+        observed = np.flatnonzero(~missing)
+        if observed.size:
+            indexes[observed] = self.value_domain.index(series.iloc[observed])
+        return int(indexes[0]) if scalar else indexes
+
+    def at(self, indexes):
+        if not self.finite:
+            raise ValueError('Cannot enumerate a nullable domain with infinite support.')
+        scalar = np.isscalar(indexes)
+        indexes = np.asarray([indexes] if scalar else indexes)
+        if not np.issubdtype(indexes.dtype, np.integer):
+            raise TypeError('Indexes must be integers.')
+        if np.any((indexes < 0) | (indexes >= self.cardinality)):
+            raise ValueError('Indexes must lie in [0, cardinality).')
+
+        values = np.empty(indexes.shape, dtype=object)
+        missing = indexes == self.value_domain.cardinality
+        values[missing] = self.missing_value
+        if np.any(~missing):
+            values[~missing] = self.value_domain.at(indexes[~missing])
+        return values.item() if scalar else values
+
+    def __eq__(self, other):
+        if not isinstance(other, type(self)):
+            return NotImplemented
+        return (
+            self.value_domain == other.value_domain
+            and self.dtype == other.dtype
+            and missing_values_equal(self.missing_value, other.missing_value)
+        )
+
+    def __repr__(self):
+        return (
+            f'nullable[{self.value_domain!r}; '
+            f'missing={self.missing_value!r}]'
+        )
 
 
 class MaybeFinite(Protocol):
@@ -831,6 +1056,18 @@ class Frame:
         return Frame({
             name: Column.from_dtype(dtype)
             for name, dtype in dtypes.items()
+        })
+
+    @staticmethod
+    def from_dataframe(frame) -> Frame:
+        """Create a frame domain using dtype and limited series evidence."""
+        if not isinstance(frame, pd.DataFrame):
+            raise TypeError(
+                f'Expected a pandas DataFrame, got {type(frame).__name__}.'
+            )
+        return Frame({
+            name: Column.from_series(frame[name])
+            for name in frame.columns
         })
 
     def __getitem__(self, name: Hashable) -> Column:

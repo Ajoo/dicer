@@ -59,7 +59,20 @@ class Descriptor:
 
 
 class ColumnAssumptions(Descriptor):
-    pass
+    def missing_value(self, value):
+        """Declare one stored scalar to represent an abstract missing value."""
+        from dicer.domain import NullableColumn, missing_values_equal
+
+        if isinstance(self.domain, NullableColumn):
+            if not missing_values_equal(self.domain.missing_value, value):
+                raise ValueError(
+                    'Column already has a different missing value: '
+                    f'{self.domain.missing_value!r}.'
+                )
+            nullable = self.domain
+        else:
+            nullable = NullableColumn(self.domain, value)
+        return self._finalize_assume(nullable)
 
 
 class ColumnInferences(Descriptor):
@@ -154,6 +167,11 @@ def register_assume(domain_cls):
     return decorator
 
 
+# Every column can first declare a missing value. More specific assumption
+# descriptors registered later inherit this method.
+register_assume(Column)(ColumnAssumptions)
+
+
 def register_infer(domain_cls):
     if issubclass(domain_cls, Frame):
         Tracker = FrameTracker
@@ -245,7 +263,7 @@ class Tracker:
         except AttributeError:
             vals = np.asarray(series)
 
-        domain = Column.from_dtype(vals.dtype)
+        domain = Column.from_series(vals)
         return ColumnTracker(domain, vals)
     
     @staticmethod
@@ -254,7 +272,7 @@ class Tracker:
     
     @staticmethod
     def from_dataframe(df):
-        domain = Frame.from_dtypes(df.dtypes)
+        domain = Frame.from_dataframe(df)
         return FrameTracker(domain, df.copy(deep=True))
     
 
@@ -641,7 +659,7 @@ class FrameDescriptor(Descriptor):
 
     def __call__(self, name=None, *,
                  pattern=None,
-                 continuous=None, ordered=None, bounded=None,
+                 continuous=None, ordered=None, nullable=None, bounded=None,
                  bounded_left=None, bounded_right=None, finite=None,
                  min_cardinality=None, max_cardinality=None,
                  min_decimals=None, max_decimals=None,
@@ -660,6 +678,8 @@ class FrameDescriptor(Descriptor):
             If given, select only columns where ``is_continuous`` matches.
         ordered : bool, optional
             If given, select only columns where ``is_ordered`` matches.
+        nullable : bool, optional
+            If given, select only columns where ``is_nullable`` matches.
         bounded : bool, optional
             If given, select only columns where ``is_bounded`` matches.
         bounded_left : bool, optional
@@ -695,6 +715,7 @@ class FrameDescriptor(Descriptor):
         for prop, val in [
             ('continuous', continuous),
             ('ordered', ordered),
+            ('nullable', nullable),
             ('bounded', bounded),
             ('bounded_left', bounded_left),
             ('bounded_right', bounded_right),

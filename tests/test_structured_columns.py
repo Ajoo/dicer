@@ -102,6 +102,7 @@ def test_categorical_can_derive_one_hot_with_default_component_names():
 
     fit = (
         FrameTracker.from_dataframe(source)
+        .infer['color'].impute('mode')
         .transform('color', into='color_one_hot').one_hot_encode(dtype=np.int8)
         .finish()
     )
@@ -206,6 +207,8 @@ def test_conditional_rates_uses_named_fit_observation_and_defaults_components():
 
     fit = (
         FrameTracker.from_dataframe(train)
+        .infer['group'].impute('mode')
+        .infer['outcome'].impute('mode')
         .infer(
             'group',
             into='outcome_rates',
@@ -238,6 +241,8 @@ def test_conditional_rates_accepts_explicit_output_components():
 
     fit = (
         FrameTracker.from_dataframe(train)
+        .infer['group'].impute('mode')
+        .infer['outcome'].impute('mode')
         .infer(
             'group',
             into='rates',
@@ -263,6 +268,8 @@ def test_conditional_rates_accepts_multiple_named_using_columns():
 
     fit = (
         FrameTracker.from_dataframe(train)
+        .infer['group'].impute('mode')
+        .infer['outcome'].impute('mode')
         .infer(
             'group',
             into='rates',
@@ -289,9 +296,12 @@ def test_into_rejects_multiple_selected_sources():
 
 def test_components_must_match_structured_output_width():
     dtype = pd.CategoricalDtype(['a', 'b'])
-    tracker = FrameTracker.from_dataframe(pd.DataFrame({
-        'category': pd.Categorical(['a'], dtype=dtype),
-    }))
+    tracker = (
+        FrameTracker.from_dataframe(pd.DataFrame({
+            'category': pd.Categorical(['a'], dtype=dtype),
+        }))
+        .infer['category'].impute('mode')
+    )
 
     with pytest.raises(ValueError, match='requires 2 physical components'):
         tracker.transform(

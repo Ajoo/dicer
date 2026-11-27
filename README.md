@@ -186,7 +186,7 @@ tracker.infer(continuous=True)               # columns whose domain is continuou
 tracker.transform(bounded=True, max_decimals=0)
 ```
 
-The available property filters are `continuous`, `ordered`, `bounded`,
+The available property filters are `continuous`, `ordered`, `nullable`, `bounded`,
 `bounded_left`, `bounded_right`, `finite`, `min_cardinality`/`max_cardinality`
 and `min_decimals`/`max_decimals`. They match on the column's *current* domain.
 This lets you write rules like "convert every column with no decimal places to integers"
@@ -206,6 +206,56 @@ validated against the tracked data immediately. If you assume
 `occupancy <= 0.5` and the training data disagrees, you get an error at that
 line, not a silent clip. `has_support` turns the open-ended object
 column into a finite, unordered domain with exactly three values.
+
+### Missing values and imputation
+
+Pandas nullable dtypes such as `Int64`, `Float64`, `boolean`, and `string`
+produce nullable domains with `pd.NA` as their missing value. An ordinary
+floating-point series containing `np.nan` is also treated as nullable. Other
+sentinels are semantic knowledge and must be declared explicitly:
+
+```python
+tracker = (
+    FrameTracker.from_dataframe(df)
+    .assume["count"].missing_value(-1)
+    .assume["count"].nonnegative()
+    .assume["status"].missing_value("N/A")
+    .assume["status"].has_support(["open", "closed"])
+)
+```
+
+Declare the missing value before assumptions that the raw sentinel would
+violate. Those later assumptions apply only to non-missing values.
+
+Use `transform.impute` for a supplied fill value or `infer.impute` to fit one
+from the observed values:
+
+```python
+tracker = (
+    tracker
+    .transform["count"].impute(0)
+    .infer["status"].impute("mode")
+)
+```
+
+Fitted strategies are `"mean"` for floating-point values, `"median"` for
+ordered values, and `"mode"` for any scalar value domain. To retain a missing
+indicator, derive it before replacing the source:
+
+```python
+tracker_with_indicator = (
+    FrameTracker.from_dataframe(df)
+    .assume["status"].missing_value("N/A")
+    .assume["status"].has_support(["open", "closed"])
+    .transform("status", into="status_missing").missing_indicator()
+    .infer["status"].impute("mode")
+)
+```
+
+Imputation is deterministic but lossy: an imputed value and a genuine value
+equal to the fill value cannot be distinguished afterward. Distribution
+pullback through imputation is therefore unsupported without an explicit
+missingness reconstruction model.
 
 ### Inference
 

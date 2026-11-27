@@ -172,6 +172,7 @@ def test_frame_categorical_encode_permute_as_ordered_replays_full_pipeline():
 
     fit = (
         FrameTracker.from_dataframe(train)
+        .infer['grade'].impute('mode')
         .transform['grade'].encode()
         .transform['grade'].permute([1, 0])
         .transform['grade'].as_ordered()
@@ -237,6 +238,7 @@ def test_frame_rank_by_frequency_fits_and_replays_categorical_ranking():
 
     fit = (
         FrameTracker.from_dataframe(train)
+        .infer['grade'].impute('mode')
         .transform['grade'].encode()
         .infer['grade'].rank_by_frequency(ascending=True)
         .finish()
@@ -299,6 +301,7 @@ def test_frame_frequency_encode_fits_and_replays_categorical_frequencies():
 
     fit = (
         FrameTracker.from_dataframe(train)
+        .infer['category'].impute('mode')
         .transform['category'].encode()
         .infer['category'].frequency_encode()
         .finish()

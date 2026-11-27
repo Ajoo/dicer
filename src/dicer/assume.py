@@ -108,5 +108,31 @@ class GenericColumnAssumptions(ColumnAssumptions):
     @A
     def has_support(domain, values):
         return d.FiniteUnorderedColumn(values, dtype=domain.dtype)
+
+
+@register_assume(d.NullableColumn)
+class NullableColumnAssumptions(ColumnAssumptions):
+    """Apply ordinary assumptions only to a nullable column's values."""
+
+    def __getattr__(self, name):
+        if name.startswith('_'):
+            raise AttributeError(name)
+
+        assumptions = self.domain.value_domain._Assumptions(
+            self.domain.value_domain,
+        )
+        method = getattr(assumptions, name, None)
+        if method is None:
+            raise AttributeError(
+                f'{self.domain.value_domain} has no {name} assume method.'
+            )
+
+        def lifted(*args, **kwargs):
+            value_domain = method(*args, **kwargs)
+            return self._finalize_assume(
+                self.domain.with_value_domain(value_domain)
+            )
+
+        return lifted
     
     
