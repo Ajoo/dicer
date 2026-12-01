@@ -5,158 +5,316 @@ import pytest
 from dicer import Column, FrameTracker, NullableColumn
 from dicer import domain as d
 from dicer.tracking import ColumnTracker
-from dicer.transform.missing import Impute, MissingIndicator
+from dicer.transform.missing import (
+    AsMissingValue,
+    Impute,
+    MissingAwareTransformation,
+    MissingIndicator,
+)
 
 
 @pytest.mark.parametrize(
-    'dtype, value_type',
+    'dtype, column_type, missing_value',
     [
-        (pd.Int64Dtype(), d.IntegerColumn),
-        (pd.Float64Dtype(), d.FloatingPointColumn),
-        (pd.BooleanDtype(), d.GenericColumn),
-        (pd.StringDtype(), d.GenericColumn),
+        (np.dtype(np.float64), d.FloatingPointColumn, np.nan),
+        (pd.Int64Dtype(), d.IntegerColumn, pd.NA),
+        (pd.Float64Dtype(), d.FloatingPointColumn, pd.NA),
+        (pd.BooleanDtype(), d.GenericColumn, pd.NA),
+        (pd.StringDtype(), d.GenericColumn, pd.NA),
     ],
 )
-def test_pandas_nullable_dtypes_create_nullable_domains(dtype, value_type):
-    column = Column.from_dtype(dtype)
-
-    assert isinstance(column, NullableColumn)
-    assert isinstance(column.value_domain, value_type)
-    assert column.dtype == dtype
-    assert column.missing_value is pd.NA
-
-
-def test_numpy_dtypes_do_not_imply_nullability():
-    assert isinstance(Column.from_dtype(np.float64), d.FloatingPointColumn)
-    assert isinstance(Column.from_dtype(np.int64), d.IntegerColumn)
-    assert not Column.from_dtype(np.float64).is_nullable
-
-
-def test_float_series_with_nan_is_nullable_evidence():
-    column = Column.from_series(pd.Series([1.0, np.nan]))
-
-    assert isinstance(column, NullableColumn)
-    assert np.isnan(column.missing_value)
-    assert isinstance(column.value_domain, d.FloatingPointColumn)
-
-
-def test_non_float_series_does_not_infer_sentinel():
-    column = Column.from_series(pd.Series(['ok', 'N/A'], dtype=object))
-
-    assert isinstance(column, d.GenericColumn)
-    assert not column.is_nullable
-
-
-@pytest.mark.parametrize(
-    'value_domain, missing_value',
-    [
-        (d.FloatingPointColumn(-1.0, 1.0), np.nan),
-        (d.FixedPointColumn(2, 0.0, 1.0), np.nan),
-        (d.IntegerColumn(0, 10), -1),
-        (d.FiniteUnorderedColumn(['a', 'b']), 'N/A'),
-    ],
-)
-def test_nullable_type_metadata_comes_from_value_domain(
-    value_domain,
+def test_native_missing_dtypes_are_nullable_by_default(
+    dtype,
+    column_type,
     missing_value,
 ):
-    column = NullableColumn(value_domain, missing_value)
+    column = Column.from_dtype(dtype)
 
-    assert column.ordered == value_domain.ordered
-    assert column.is_ordered == value_domain.is_ordered
-    assert column.is_continuous == getattr(
-        value_domain,
-        'is_continuous',
-        False,
-    )
-    assert column.is_bounded == getattr(value_domain, 'is_bounded', False)
-    assert column.is_bounded_left == getattr(
-        value_domain,
-        'is_bounded_left',
-        False,
-    )
-    assert column.is_bounded_right == getattr(
-        value_domain,
-        'is_bounded_right',
-        False,
-    )
-    if hasattr(value_domain, 'decimals'):
-        assert column.decimals == value_domain.decimals
+    assert isinstance(column, column_type)
+    assert not isinstance(column, NullableColumn)
+    assert column.is_nullable
+    assert column.dtype == dtype
+    if missing_value is pd.NA:
+        assert column.missing_value is pd.NA
     else:
-        assert not hasattr(column, 'decimals')
+        assert np.isnan(column.missing_value)
 
 
-def test_categorical_dtype_implies_nullability():
+def test_numpy_integer_and_object_dtypes_are_not_natively_nullable():
+    integer = Column.from_dtype(np.dtype(np.int64))
+    objects = Column.from_dtype(np.dtype(object))
+
+    assert isinstance(integer, d.IntegerColumn)
+    assert not integer.is_nullable
+    assert not integer.supports_native_missing
+    assert isinstance(objects, d.GenericColumn)
+    assert not objects.is_nullable
+    assert not objects.supports_native_missing
+
+
+def test_float_series_is_nullable_even_without_nan():
+    with_nan = Column.from_series(pd.Series([1.0, np.nan]))
+    without_nan = Column.from_series(pd.Series([1.0, 2.0]))
+
+    assert isinstance(with_nan, d.FloatingPointColumn)
+    assert isinstance(without_nan, d.FloatingPointColumn)
+    assert with_nan.is_nullable
+    assert without_nan.is_nullable
+
+
+def test_categorical_dtype_is_directly_nullable():
+    dtype = pd.CategoricalDtype(['open', 'closed'])
+    column = Column.from_dtype(dtype)
+
+    assert isinstance(column, d.PandasCategoricalColumn)
+    assert column.is_nullable
+    assert column.dtype == dtype
+    assert np.isnan(column.missing_value)
+
+
+def test_native_nullable_validation_masks_missing_values():
+    column = Column.from_dtype(pd.Int64Dtype()).with_new_bounds(
+        lower_bound=0,
+    )
+
+    column.validate(pd.Series([0, pd.NA, 4], dtype='Int64'))
+    with pytest.raises(ValueError, match='within'):
+        column.validate(pd.Series([-1, pd.NA, 4], dtype='Int64'))
+
+    nonnullable = column.with_nullable(False)
+    with pytest.raises(ValueError, match='Missing values'):
+        nonnullable.validate(pd.Series([0, pd.NA], dtype='Int64'))
+
+
+def test_infer_missing_sets_native_nullable_flag_from_data():
+    absent = ColumnTracker.from_series(
+        pd.Series([1.0, 2.0])
+    ).infer.missing()
+    present = ColumnTracker.from_series(
+        pd.Series([1.0, np.nan])
+    ).infer.missing()
+
+    assert not absent.is_nullable
+    assert present.is_nullable
+
+
+def test_assume_missing_without_value_enables_native_nullability():
+    tracker = (
+        ColumnTracker.from_series(pd.Series([1.0, 2.0]))
+        .infer.missing()
+    )
+
+    assert not tracker.is_nullable
+    assert tracker.assume.missing().is_nullable
+
+
+def test_assume_missing_without_value_requires_native_representation():
+    tracker = ColumnTracker.from_series(
+        pd.Series([1, 2], dtype=np.int64)
+    )
+
+    with pytest.raises(TypeError, match='requires an explicit missing value'):
+        tracker.assume.missing()
+
+
+def test_none_remains_a_valid_explicit_missing_value():
+    values = pd.Series(['open', None, 'closed'], dtype=object)
+    domain = (
+        ColumnTracker.from_series(values)
+        .assume.missing(None)
+        .unpack('domain')
+    )
+
+    assert isinstance(domain, NullableColumn)
+    assert domain.missing_value is None
+
+
+def test_infer_missing_unwraps_unused_explicit_sentinel():
+    tracker = (
+        ColumnTracker.from_series(pd.Series([1, 2], dtype=np.int64))
+        .assume.missing(-1)
+        .infer.missing()
+    )
+
+    assert isinstance(tracker.unpack('domain'), d.IntegerColumn)
+    assert not tracker.is_nullable
+
+
+def test_native_nullable_float_transform_preserves_nan():
+    values = pd.Series([1.0, np.nan, 3.0])
+    fit = ColumnTracker.from_series(values).transform.affine(2.0, 1.0).finish()
+
+    assert isinstance(fit.transformation, MissingAwareTransformation)
+    assert fit.transformation.output_domain.is_nullable
+    assert fit.data[0] == 3.0
+    assert np.isnan(fit.data[1])
+    assert fit.data[2] == 7.0
+
+
+def test_null_preserving_transform_accepts_an_all_missing_batch():
+    values = pd.Series([np.nan, np.nan], dtype=np.float64)
+    fit = ColumnTracker.from_series(values).transform.affine(2.0, 1.0).finish()
+
+    assert np.all(np.isnan(fit.data))
+
+
+def test_pandas_nullable_integer_transform_preserves_pd_na():
+    values = pd.Series([1, pd.NA, 3], dtype='Int64')
+    fit = ColumnTracker.from_series(values).transform.affine(1, 1).finish()
+
+    assert fit.data.tolist() == [2, pd.NA, 4]
+    assert fit.data.dtype == pd.Int64Dtype()
+    assert fit.transformation.output_domain.is_nullable
+
+
+def test_nullable_categorical_encode_preserves_missing_as_nullable_code():
     values = pd.Series(pd.Categorical(
         ['open', None, 'closed'],
         categories=['open', 'closed'],
     ))
-    column = Column.from_series(values)
-    assert isinstance(column, NullableColumn)
-    assert isinstance(column.value_domain, d.PandasCategoricalColumn)
-    assert np.isnan(column.missing_value)
+    fit = ColumnTracker.from_series(values).transform.encode().finish()
 
+    assert fit.data.tolist() == [0, pd.NA, 1]
+    assert fit.data.dtype == pd.Int64Dtype()
+    assert isinstance(fit.transformation.output_domain, d.UnorderedIntegerColumn)
+    assert fit.transformation.output_domain.is_nullable
+
+
+def test_native_nullable_inference_uses_only_observed_values():
+    values = pd.Series([2.0, np.nan, 5.0])
+    inferred = ColumnTracker.from_series(values).infer.lb()
+
+    assert inferred.lb == 2.0
+    assert inferred.is_nullable
+
+    fit = inferred.infer.standardize().finish()
+    assert np.isnan(fit.data[1])
+
+
+def test_fitted_transform_ignores_missing_and_preserves_it_in_output():
+    values = pd.Series(pd.Categorical(
+        ['a', None, 'a', 'b'],
+        categories=['a', 'b'],
+    ))
     fit = (
         ColumnTracker.from_series(values)
-        .infer.impute('mode')
+        .transform.encode()
+        .infer.frequency_encode()
         .finish()
     )
 
-    assert fit.data.tolist() == ['open', 'open', 'closed']
-    assert isinstance(fit.data, pd.Categorical)
+    np.testing.assert_allclose(
+        fit.data[[0, 2, 3]],
+        [2 / 3, 2 / 3, 1 / 3],
+    )
+    assert np.isnan(fit.data[1])
+    assert fit.transformation.output_domain.is_nullable
 
 
-def test_nullable_validation_masks_sentinel_before_value_validation():
+def test_structured_transform_requires_nonnullable_input():
+    values = pd.Series(pd.Categorical(
+        ['open', 'closed'],
+        categories=['open', 'closed'],
+    ))
+    tracker = ColumnTracker.from_series(values)
+
+    with pytest.raises(NotImplementedError, match='structured output'):
+        tracker.transform.one_hot_encode()
+
+    fit = tracker.infer.missing().transform.one_hot_encode().finish()
+    assert fit.data.shape == (2, 2)
+
+
+def test_assume_missing_wraps_only_non_native_column_types():
     values = pd.Series([1, -1, 2], dtype=np.int64)
-    tracker = (
+    tracker = ColumnTracker.from_series(values).assume.missing(-1)
+
+    assert isinstance(tracker.unpack('domain'), NullableColumn)
+    assert tracker.missing_value == -1
+
+    native = ColumnTracker.from_series(pd.Series([1.0, 2.0]))
+    with pytest.raises(ValueError, match='native missing representation'):
+        native.assume.missing(-1.0)
+
+
+def test_assume_missing_value_remains_an_alias():
+    values = pd.Series([1, -1, 2], dtype=np.int64)
+    column = (
         ColumnTracker.from_series(values)
         .assume.missing_value(-1)
-        .assume.nonnegative()
+        .unpack('domain')
     )
-    column = tracker.unpack('domain')
+
+    assert isinstance(column, NullableColumn)
+    assert column.missing_value == -1
+
+
+def test_explicit_sentinel_assumptions_apply_to_observed_values():
+    values = pd.Series([1, -1, 2], dtype=np.int64)
+    column = (
+        ColumnTracker.from_series(values)
+        .assume.missing(-1)
+        .assume.nonnegative()
+        .unpack('domain')
+    )
 
     column.validate(pd.Series([-1, 0, 4]))
     with pytest.raises(ValueError, match='within'):
         column.validate(pd.Series([-2, -1, 4]))
 
 
-def test_nullable_support_excludes_string_sentinel():
-    values = pd.Series(['open', 'N/A', 'closed'], dtype=object)
-    column = (
+def test_explicit_sentinel_transform_normalizes_to_native_output_missing():
+    values = pd.Series([1, -1, 3], dtype=np.int64)
+    fit = (
         ColumnTracker.from_series(values)
-        .assume.missing_value('N/A')
-        .assume.has_support(['open', 'closed'])
+        .assume.missing(-1)
+        .transform.affine(1, 1)
+        .finish()
+    )
+
+    assert fit.data.tolist() == [2, pd.NA, 4]
+    assert fit.data.dtype == pd.Int64Dtype()
+    assert fit.transformation.output_domain.is_nullable
+    assert not isinstance(fit.transformation.output_domain, NullableColumn)
+
+
+def test_explicit_sentinel_inference_uses_only_observed_values():
+    values = pd.Series([2, -1, 5], dtype=np.int64)
+    tracker = ColumnTracker.from_series(values).assume.missing(-1)
+
+    inferred = tracker.infer.lb()
+    assert inferred.value_domain.lb == 2
+
+    fit = tracker.infer.quantile_discretize(2).finish()
+    assert fit.data.tolist() == [0, pd.NA, 1]
+
+
+def test_finite_sentinel_is_removed_from_value_support():
+    values = np.asarray(['open', 'N/A', 'closed'], dtype=object)
+    column = (
+        ColumnTracker(
+            d.FiniteUnorderedColumn(['open', 'N/A', 'closed']),
+            data=values,
+        )
+        .assume.missing('N/A')
         .unpack('domain')
     )
 
-    assert np.array_equal(column.value_domain.values, ['open', 'closed'])
+    assert column.value_domain.values.tolist() == ['open', 'closed']
     column.validate(values)
-    with pytest.raises(ValueError, match='finite domain'):
-        column.validate(pd.Series(['unknown', 'N/A']))
 
 
-def test_different_missing_value_cannot_replace_existing_declaration():
-    tracker = ColumnTracker.from_series(pd.Series([1, -1]))
-    tracker = tracker.assume.missing_value(-1)
+def test_explicit_nullable_domain_delegates_value_metadata():
+    value_domain = d.IntegerColumn(0, 10)
+    column = NullableColumn(value_domain, -1)
 
-    with pytest.raises(ValueError, match='different missing value'):
-        tracker.assume.missing_value(-2)
-
-
-def test_null_like_markers_use_pandas_missing_semantics():
-    left = NullableColumn(d.FloatingPointColumn(), np.nan)
-    same = NullableColumn(d.FloatingPointColumn(), np.nan)
-    pandas_na = NullableColumn(d.FloatingPointColumn(), pd.NA)
-
-    assert left == same
-    assert left == pandas_na
-    left.validate(pd.Series([1.0, np.nan]))
-    values = pd.Series([np.nan, pd.NA, None], dtype=object)
-    assert left.is_missing(values).tolist() == [True, True, True]
-    assert pandas_na.is_missing(values).tolist() == [True, True, True]
+    assert column.ordered == value_domain.ordered
+    assert column.is_continuous == value_domain.is_continuous
+    assert column.is_bounded == value_domain.is_bounded
+    assert column.decimals == value_domain.decimals
 
 
-def test_finite_nullable_domain_enumerates_missing_last():
+def test_finite_explicit_nullable_domain_enumerates_missing_last():
     column = NullableColumn(d.FiniteUnorderedColumn(['a', 'b']), 'N/A')
 
     assert column.cardinality == 3
@@ -165,33 +323,78 @@ def test_finite_nullable_domain_enumerates_missing_last():
     assert column.values.tolist() == ['a', 'b', 'N/A']
 
 
+@pytest.mark.parametrize(
+    'domain, value',
+    [
+        (d.IntegerColumn(0, 2), 1),
+        (d.FiniteOrderedColumn([1.0, 2.0]), 1.0),
+        (d.FiniteUnorderedColumn(['a', 'b']), 'a'),
+        (
+            d.PandasCategoricalColumn(pd.CategoricalDtype(['a', 'b'])),
+            'a',
+        ),
+        (d.UnorderedIntegerColumn(3), 1),
+        (NullableColumn(d.FiniteUnorderedColumn(['a', 'b']), 'N/A'), 'N/A'),
+    ],
+)
+def test_finite_domain_index_returns_int_for_scalar(domain, value):
+    assert type(domain.index(value)) is int
+
+
 def test_finite_value_domain_cannot_also_contain_missing_value():
     with pytest.raises(ValueError, match='must not also belong'):
         NullableColumn(d.FiniteUnorderedColumn(['a', 'N/A']), 'N/A')
 
 
-def test_constant_imputation_removes_nullability():
+def test_categorical_value_can_be_transformed_to_native_missing():
+    dtype = pd.CategoricalDtype(['open', 'closed', 'N/A'])
+    values = pd.Series(pd.Categorical(
+        ['open', 'N/A', None, 'closed'],
+        dtype=dtype,
+    ))
+    fit = (
+        ColumnTracker.from_series(values)
+        .transform.as_missing_value('N/A')
+        .finish()
+    )
+
+    assert isinstance(fit.transformation, MissingAwareTransformation)
+    assert isinstance(fit.transformation.transformation, AsMissingValue)
+    assert isinstance(
+        fit.transformation.output_domain,
+        d.PandasCategoricalColumn,
+    )
+    assert fit.transformation.output_domain.values.tolist() == ['open', 'closed']
+    assert fit.data.categories.tolist() == ['open', 'closed']
+    assert fit.data[0] == 'open'
+    assert pd.isna(fit.data[1])
+    assert pd.isna(fit.data[2])
+    assert fit.data[3] == 'closed'
+
+
+def test_constant_imputation_removes_explicit_nullability():
     values = pd.Series([1, -1, 3], dtype=np.int64)
     fit = (
         ColumnTracker.from_series(values)
-        .assume.missing_value(-1)
+        .assume.missing(-1)
         .transform.impute(0)
         .finish()
     )
 
     assert np.array_equal(fit.data, [1, 0, 3])
     assert isinstance(fit.transformation, Impute)
-    assert isinstance(fit.transformation.output_domain, d.IntegerColumn)
+    assert not fit.transformation.output_domain.is_nullable
 
 
-def test_pandas_nullable_dtype_is_preserved_by_imputation():
+def test_native_imputation_preserves_pandas_dtype_and_removes_nullability():
     train = pd.DataFrame({'count': pd.Series([1, pd.NA, 3], dtype='Int64')})
     fit = FrameTracker.from_dataframe(train).transform['count'].impute(0).finish()
 
     assert fit.data['count'].tolist() == [1, 0, 3]
     assert fit.data['count'].dtype == pd.Int64Dtype()
-    assert fit.transformation.output_domain['count'].dtype == pd.Int64Dtype()
-    fit.transformation.output_domain.validate(fit.data)
+    output = fit.transformation.output_domain['count']
+    assert output.dtype == pd.Int64Dtype()
+    assert not output.is_nullable
 
 
 @pytest.mark.parametrize(
@@ -204,19 +407,7 @@ def test_fitted_float_imputation_strategies(strategy, expected):
 
     assert fit.transformation.fill_value == expected
     assert fit.data[1] == expected
-
-
-def test_mode_imputation_tie_uses_first_observed_value():
-    values = pd.Series(['b', 'N/A', 'a', 'a', 'b'], dtype=object)
-    fit = (
-        ColumnTracker.from_series(values)
-        .assume.missing_value('N/A')
-        .infer.impute('mode')
-        .finish()
-    )
-
-    assert fit.transformation.fill_value == 'b'
-    assert fit.data.tolist() == ['b', 'b', 'a', 'a', 'b']
+    assert not fit.transformation.output_domain.is_nullable
 
 
 def test_inferred_imputation_rejects_all_missing_values():
@@ -226,19 +417,33 @@ def test_inferred_imputation_rejects_all_missing_values():
         ColumnTracker.from_series(values).infer.impute('median')
 
 
+def test_mode_imputation_tie_uses_first_observed_value():
+    values = pd.Series(['b', 'N/A', 'a', 'a', 'b'], dtype=object)
+    fit = (
+        ColumnTracker.from_series(values)
+        .assume.missing('N/A')
+        .infer.impute('mode')
+        .finish()
+    )
+
+    assert fit.transformation.fill_value == 'b'
+    assert fit.data.tolist() == ['b', 'b', 'a', 'a', 'b']
+
+
 def test_mean_imputation_rejects_integer_value_domain():
-    values = pd.Series([1, -1, 3], dtype=np.int64)
-    tracker = ColumnTracker.from_series(values).assume.missing_value(-1)
+    tracker = (
+        ColumnTracker.from_series(pd.Series([1, -1, 3], dtype=np.int64))
+        .assume.missing(-1)
+    )
 
     with pytest.raises(TypeError, match='floating-point'):
         tracker.infer.impute('mean')
 
 
-def test_imputation_value_must_belong_to_value_domain():
-    values = pd.Series([1, -1, 3], dtype=np.int64)
+def test_imputation_value_must_belong_to_observed_value_domain():
     tracker = (
-        ColumnTracker.from_series(values)
-        .assume.missing_value(-1)
+        ColumnTracker.from_series(pd.Series([1, -1, 3], dtype=np.int64))
+        .assume.missing(-1)
         .assume.nonnegative()
     )
 
@@ -246,13 +451,13 @@ def test_imputation_value_must_belong_to_value_domain():
         tracker.transform.impute(-2)
 
 
-def test_frame_replay_uses_frozen_sentinel_and_fill_value():
+def test_frame_replay_uses_fitted_native_imputation_value():
     train = pd.DataFrame({'value': [1.0, np.nan, 5.0]})
     fit = FrameTracker.from_dataframe(train).infer['value'].impute('median').finish()
-    test = pd.DataFrame({'value': [np.nan, 9.0]})
+    holdout = pd.DataFrame({'value': [np.nan, 9.0]})
 
-    fit.transformation.validate(test)
-    replayed = fit.transformation.apply(test)
+    fit.transformation.validate(holdout)
+    replayed = fit.transformation.apply(holdout)
 
     assert replayed['value'].tolist() == [3.0, 9.0]
     assert fit.transformation['value'].fill_value == 3.0
@@ -262,7 +467,7 @@ def test_assumption_after_imputation_restricts_nullable_input_domain():
     source = pd.DataFrame({'count': [2, -1, 4]})
     fit = (
         FrameTracker.from_dataframe(source)
-        .assume['count'].missing_value(-1)
+        .assume['count'].missing(-1)
         .transform['count'].impute(0)
         .assume['count'].nonnegative()
         .finish()
@@ -278,7 +483,7 @@ def test_missing_indicator_can_be_derived_before_imputation():
     source = pd.DataFrame({'count': [2, -1, 4]})
     fit = (
         FrameTracker.from_dataframe(source)
-        .assume['count'].missing_value(-1)
+        .assume['count'].missing(-1)
         .transform('count', into='count_missing').missing_indicator()
         .transform['count'].impute(0)
         .finish()
@@ -288,15 +493,14 @@ def test_missing_indicator_can_be_derived_before_imputation():
         'count': [2, 0, 4],
         'count_missing': [0, 1, 0],
     }
-    assert fit.data['count_missing'].dtype == np.dtype(np.uint8)
     assert isinstance(fit.transformation['count'], Impute)
     assert isinstance(fit.transformation['count_missing'], MissingIndicator)
 
 
-def test_nullable_filter_selects_only_nullable_columns():
+def test_nullable_filter_uses_domain_flag_not_observed_null_count():
     source = pd.DataFrame({
-        'nullable': [1.0, np.nan],
-        'ordinary': [1.0, 2.0],
+        'with_nan': [1.0, np.nan],
+        'without_nan': [1.0, 2.0],
     })
     fit = (
         FrameTracker.from_dataframe(source)
@@ -304,15 +508,15 @@ def test_nullable_filter_selects_only_nullable_columns():
         .finish()
     )
 
-    assert not fit.transformation.output_domain['nullable'].is_nullable
-    assert not fit.transformation.output_domain['ordinary'].is_nullable
-    assert fit.data['nullable'].tolist() == [1.0, 0.0]
+    assert not fit.transformation.output_domain['with_nan'].is_nullable
+    assert not fit.transformation.output_domain['without_nan'].is_nullable
+    assert fit.data['with_nan'].tolist() == [1.0, 0.0]
 
 
-def test_imputation_distribution_pullback_is_explicitly_unsupported():
+def test_imputation_distribution_pullback_is_unsupported():
     transformation = Impute(
-        NullableColumn(d.FloatingPointColumn(), np.nan),
-        0.0,
+        NullableColumn(d.IntegerColumn(), -1),
+        0,
     )
 
     with pytest.raises(NotImplementedError, match='pullback'):

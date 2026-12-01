@@ -257,7 +257,10 @@ class FiniteUnorderedTransformations(ColumnTransformations):
             categories=input_domain.values,
             ordered=ordered,
         )
-        output_domain = domain.PandasCategoricalColumn(dtype)
+        output_domain = domain.PandasCategoricalColumn(
+            dtype,
+            nullable=input_domain.is_nullable,
+        )
         return _recode_pair(input_domain, output_domain)
 
     @T
@@ -295,6 +298,12 @@ class UnorderedIntegerTransformations(FiniteUnorderedTransformations):
 class PandasCategoricalTransformations(ColumnTransformations):
 
     @T
+    def as_missing_value(input_domain, value):
+        from dicer.transform.missing import AsMissingValue
+
+        return AsMissingValue(input_domain, value)
+
+    @T
     def encode(input_domain):
         return _recode_pair(input_domain, _encoded_domain(input_domain))
 
@@ -322,6 +331,7 @@ class OneHotTransformations(SimplexTransformations):
     @T
     def to_categorical(input_domain, ordered=False):
         output_domain = domain.PandasCategoricalColumn(
-            pd.CategoricalDtype(input_domain.categories, ordered=ordered)
+            pd.CategoricalDtype(input_domain.categories, ordered=ordered),
+            nullable=input_domain.is_nullable,
         )
         return _recode_pair(input_domain, output_domain)

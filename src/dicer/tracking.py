@@ -20,6 +20,9 @@ class FitResult(NamedTuple):
     transformation: Transformation | FrameTransformation
 
 
+_MISSING_VALUE_UNSET = object()
+
+
 @dataclass(frozen=True)
 class ObservedColumn:
     """A name-free domain and aligned values supplied to an inference."""
@@ -59,9 +62,29 @@ class Descriptor:
 
 
 class ColumnAssumptions(Descriptor):
-    def missing_value(self, value):
-        """Declare one stored scalar to represent an abstract missing value."""
-        from dicer.domain import NullableColumn, missing_values_equal
+    def missing(self, value=_MISSING_VALUE_UNSET):
+        """Allow native missing values or declare an explicit sentinel."""
+        from dicer.domain import (
+            FiniteColumn,
+            NullableColumn,
+            PandasCategoricalColumn,
+            _is_missing_scalar,
+            missing_values_equal,
+        )
+
+        if value is _MISSING_VALUE_UNSET:
+            if isinstance(self.domain, NullableColumn):
+                nullable = self.domain
+            elif self.domain.supports_native_missing:
+                nullable = self.domain.with_nullable(True)
+            else:
+                raise TypeError(
+                    f'{type(self.domain).__name__} requires an explicit '
+                    'missing value.'
+                )
+            return self._finalize_assume(nullable)
+
+        _is_missing_scalar(value)
 
         if isinstance(self.domain, NullableColumn):
             if not missing_values_equal(self.domain.missing_value, value):
@@ -71,25 +94,97 @@ class ColumnAssumptions(Descriptor):
                 )
             nullable = self.domain
         else:
-            nullable = NullableColumn(self.domain, value)
+            value_domain = self.domain
+            if value_domain.supports_native_missing:
+                if missing_values_equal(value, value_domain.missing_value):
+                    return self._finalize_assume(
+                        value_domain.with_nullable(True)
+                    )
+                if isinstance(value_domain, PandasCategoricalColumn):
+                    raise ValueError(
+                        'Pandas categorical columns have a native missing '
+                        'representation. To treat a category as missing, use '
+                        '.transform.as_missing_value(value).'
+                    )
+                raise ValueError(
+                    'This column type already has a native missing '
+                    'representation and cannot declare a second sentinel.'
+                )
+            if isinstance(value_domain, FiniteColumn):
+                try:
+                    index = value_domain.index(value)
+                except (TypeError, ValueError):
+                    index = -1
+                if index >= 0:
+                    value_domain = value_domain.without_value(value)
+            nullable = NullableColumn(value_domain, value)
         return self._finalize_assume(nullable)
+
+    def missing_value(self, value=_MISSING_VALUE_UNSET):
+        """Backward-compatible alias for :meth:`missing`."""
+        return self.missing(value)
 
 
 class ColumnInferences(Descriptor):
-    def _get_data(self, data=None):
+    def _get_raw_data(self, data=None):
         if data is not None:
             return data
         if self._tracker is not None and self._tracker._tracked_data is not None:
-            return np.asarray(self._tracker._tracked_data)
+            return self._tracker._tracked_data
         raise ValueError(
             "No data provided. Pass `data=` or use a tracker with tracked data."
         )
+
+    def _get_data(self, data=None):
+        data = np.asarray(self._get_raw_data(data))
+        if not self.domain.is_nullable:
+            return data
+        missing = self.domain.is_missing(data)
+        return data[~missing]
+
+    def missing(self, data=None):
+        """Infer whether a native or declared missing value occurs in data."""
+        from dicer.domain import NullableColumn
+
+        data = self._get_raw_data(data)
+        if isinstance(self.domain, NullableColumn):
+            inferred = (
+                self.domain
+                if np.any(self.domain.is_missing(data))
+                else self.domain.value_domain
+            )
+        elif self.domain.supports_native_missing:
+            inferred = self.domain.with_nullable(
+                np.any(self.domain.is_missing(data))
+            )
+        else:
+            raise TypeError(
+                f'{type(self.domain).__name__} has no intrinsic missing value '
+                'to infer.'
+            )
+        return self._finalize_assume(inferred)
+
+    def impute(self, strategy='mode', *, data=None):
+        from dicer.infer.missing import infer_impute
+
+        values = self._get_raw_data(data)
+        return infer_impute(self._domain_or_tracker, values, strategy)
 
 
 class ColumnTransformations(Descriptor):
     def _inverse_projection(self, other_domain):
         assert self.domain == other_domain
         return None
+
+    def impute(self, fill_value):
+        from dicer.transform.missing import Impute
+
+        return self._finalize_transform(Impute(self.domain, fill_value))
+
+    def missing_indicator(self):
+        from dicer.transform.missing import MissingIndicator
+
+        return self._finalize_transform(MissingIndicator(self.domain))
 
 
 # ----------  Decorators for methods of Descriptor Classes ------------
@@ -108,11 +203,22 @@ def A(assumption):
 def T(transformation_method):
     @wraps(transformation_method)
     def transformation(self: ColumnTransformations, *args, **kwargs):
-        t = transformation_method(self.domain, *args, **kwargs)
+        input_domain = self.domain
+        construction_domain = input_domain
+        if input_domain.is_nullable:
+            from dicer.domain import NullableColumn
+
+            if not isinstance(input_domain, NullableColumn):
+                construction_domain = input_domain.with_nullable(False)
+
+        t = transformation_method(construction_domain, *args, **kwargs)
         if isinstance(t, tuple):
             assert len(t) == 2
             t, t_inv = t
-            projection = self._inverse_projection(t_inv.output_domain)
+            projection_owner = type(self)(construction_domain)
+            projection = projection_owner._inverse_projection(
+                t_inv.output_domain
+            )
             if projection is not None:
                 from dicer.transform._base import ConfigurableSeriesTransformation
 
@@ -122,6 +228,10 @@ def T(transformation_method):
                     [t_inv, projection],
                 )
             t = t.with_inverse(t_inv)
+        if input_domain.is_nullable and construction_domain is not input_domain:
+            from dicer.transform.missing import lift_transformation
+
+            t = lift_transformation(t, input_domain)
         return self._finalize_transform(t)
 
     return transformation
@@ -130,7 +240,35 @@ def T(transformation_method):
 def I(infer_method):
     @wraps(infer_method)
     def inference(self: ColumnInferences, *args, data=None, **kwargs):
-        data = self._get_data(data)
+        observations = {
+            name: value
+            for name, value in kwargs.items()
+            if isinstance(value, ObservedColumn)
+        }
+        if observations:
+            primary = np.asarray(self._get_raw_data(data))
+            keep = np.ones(len(primary), dtype=bool)
+            if self.domain.is_nullable:
+                keep &= ~self.domain.is_missing(primary)
+            aligned = {}
+            for name, observation in observations.items():
+                values = np.asarray(observation.values)
+                if len(values) != len(primary):
+                    raise ValueError(
+                        f'{name} observations must align with inference data.'
+                    )
+                if observation.domain.is_nullable:
+                    keep &= ~observation.domain.is_missing(values)
+                aligned[name] = values
+            data = primary[keep]
+            for name, values in aligned.items():
+                observation = observations[name]
+                kwargs[name] = ObservedColumn(
+                    observation.domain,
+                    values[keep],
+                )
+        else:
+            data = self._get_data(data)
         return infer_method(self._domain_or_tracker, data, *args, **kwargs)
 
     return inference

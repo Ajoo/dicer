@@ -207,8 +207,8 @@ def test_conditional_rates_uses_named_fit_observation_and_defaults_components():
 
     fit = (
         FrameTracker.from_dataframe(train)
-        .infer['group'].impute('mode')
-        .infer['outcome'].impute('mode')
+        .infer['group'].missing()
+        .infer['outcome'].missing()
         .infer(
             'group',
             into='outcome_rates',
@@ -241,8 +241,8 @@ def test_conditional_rates_accepts_explicit_output_components():
 
     fit = (
         FrameTracker.from_dataframe(train)
-        .infer['group'].impute('mode')
-        .infer['outcome'].impute('mode')
+        .infer['group'].missing()
+        .infer['outcome'].missing()
         .infer(
             'group',
             into='rates',
@@ -268,8 +268,8 @@ def test_conditional_rates_accepts_multiple_named_using_columns():
 
     fit = (
         FrameTracker.from_dataframe(train)
-        .infer['group'].impute('mode')
-        .infer['outcome'].impute('mode')
+        .infer['group'].missing()
+        .infer['outcome'].missing()
         .infer(
             'group',
             into='rates',

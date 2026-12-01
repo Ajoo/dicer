@@ -115,9 +115,19 @@ class FiniteColumnInferences(ColumnInferences):
         labels = getattr(outcome.domain, 'values', None)
         if labels is None:
             labels = getattr(outcome.domain, 'categories', None)
-        return domain._apply_transform(
-            CategoryRateEncode(input_domain, rates, labels=labels)
+        transformation = CategoryRateEncode(
+            input_domain.with_nullable(False),
+            rates,
+            labels=labels,
         )
+        if input_domain.is_nullable:
+            from dicer.transform.missing import lift_transformation
+
+            transformation = lift_transformation(
+                transformation,
+                input_domain,
+            )
+        return domain._apply_transform(transformation)
 
 
 @register_infer(domain.UnorderedIntegerColumn)
@@ -140,9 +150,18 @@ class UnorderedIntegerInferences(FiniteColumnInferences):
         indexes = np.asarray(input_domain.index(vals), dtype=np.intp)
         counts = np.bincount(indexes, minlength=input_domain.cardinality)
         frequencies = counts.astype(np.float64) / vals.size
-        return domain._apply_transform(
-            FrequencyEncode(input_domain, frequencies)
+        transformation = FrequencyEncode(
+            input_domain.with_nullable(False),
+            frequencies,
         )
+        if input_domain.is_nullable:
+            from dicer.transform.missing import lift_transformation
+
+            transformation = lift_transformation(
+                transformation,
+                input_domain,
+            )
+        return domain._apply_transform(transformation)
 
     @I
     def rank_by_frequency(domain, vals, ascending=False):

@@ -148,10 +148,18 @@ def test_unordered_categorical_workflow_can_promote_codes_as_ordered():
     )
 
     encoded = input_domain.transform.encode()
-    assert encoded.unpack('domain') == d.UnorderedIntegerColumn(2)
+    encoded_domain = encoded.unpack('domain')
+    assert isinstance(encoded_domain, d.UnorderedIntegerColumn)
+    assert encoded_domain.cardinality == 2
+    assert encoded_domain.dtype == pd.Int64Dtype()
+    assert encoded_domain.is_nullable
 
     ordered = encoded.transform.as_ordered()
-    assert ordered.unpack('domain') == d.IntegerColumn(0, 1)
+    ordered_domain = ordered.unpack('domain')
+    assert isinstance(ordered_domain, d.IntegerColumn)
+    assert (ordered_domain.lb, ordered_domain.ub) == (0, 1)
+    assert ordered_domain.dtype == pd.Int64Dtype()
+    assert ordered_domain.is_nullable
     np.testing.assert_array_equal(
         ordered.transformations(pd.Categorical(
             ['high', 'low'],
@@ -546,7 +554,10 @@ def test_ordered_categorical_encode_produces_ordered_distribution():
     encoded = transformation.pushforward_distribution(source)
 
     assert isinstance(encoded, FiniteOrderedSupportDistribution)
-    assert encoded_domain == d.IntegerColumn(0, 1)
+    assert isinstance(encoded_domain, d.IntegerColumn)
+    assert (encoded_domain.lb, encoded_domain.ub) == (0, 1)
+    assert encoded_domain.dtype == pd.Int64Dtype()
+    assert encoded_domain.is_nullable
     assert encoded.domain == encoded_domain
     np.testing.assert_allclose(encoded.probabilities, [0.4, 0.6])
 
