@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 
 from dicer import domain
+from dicer.missing import active_missing_adapter
 from dicer.tracking import (
     ColumnInferences,
     I,
@@ -9,6 +10,7 @@ from dicer.tracking import (
     register_infer,
 )
 from dicer.transform.categorical import CategoryRateEncode, FrequencyEncode
+from dicer.transform.missing import lift_transformation
 
 
 @register_infer(domain.GenericColumn)
@@ -115,14 +117,13 @@ class FiniteColumnInferences(ColumnInferences):
         labels = getattr(outcome.domain, 'values', None)
         if labels is None:
             labels = getattr(outcome.domain, 'categories', None)
+        missing = active_missing_adapter(input_domain)
         transformation = CategoryRateEncode(
-            input_domain.with_nullable(False),
+            input_domain if missing is None else missing.value_domain,
             rates,
             labels=labels,
         )
-        if input_domain.is_nullable:
-            from dicer.transform.missing import lift_transformation
-
+        if missing is not None:
             transformation = lift_transformation(
                 transformation,
                 input_domain,
@@ -150,13 +151,12 @@ class UnorderedIntegerInferences(FiniteColumnInferences):
         indexes = np.asarray(input_domain.index(vals), dtype=np.intp)
         counts = np.bincount(indexes, minlength=input_domain.cardinality)
         frequencies = counts.astype(np.float64) / vals.size
+        missing = active_missing_adapter(input_domain)
         transformation = FrequencyEncode(
-            input_domain.with_nullable(False),
+            input_domain if missing is None else missing.value_domain,
             frequencies,
         )
-        if input_domain.is_nullable:
-            from dicer.transform.missing import lift_transformation
-
+        if missing is not None:
             transformation = lift_transformation(
                 transformation,
                 input_domain,

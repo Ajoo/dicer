@@ -1,85 +1,15 @@
 from __future__ import annotations
 
-from copy import copy
 from dataclasses import dataclass
 from typing import ClassVar
 
 import numpy as np
 import pandas as pd
-from pandas.api.extensions import ExtensionDtype
 
 from dicer import domain
+from dicer.missing import active_missing_adapter
 from dicer.tracking import ColumnTransformations, register_transform
 from dicer.transform._base import Transformation
-
-
-def _value_domain(nullable):
-    if isinstance(nullable, domain.NullableColumn):
-        return nullable.value_domain
-    return nullable.with_nullable(False)
-
-
-def _native_nullable_integer(integer):
-    result = copy(integer)
-    result.dtype = pd.Int64Dtype()
-    result.is_nullable = True
-    return result
-
-
-def _nullable_output(output_domain, sentinel=None):
-    if output_domain.event_size != 1:
-        raise NotImplementedError(
-            'This transformation cannot preserve a missing scalar in a '
-            'structured output. Impute first or define explicit structured '
-            'missing-value semantics.'
-        )
-    if output_domain.supports_native_missing:
-        return output_domain.with_nullable(True)
-    if isinstance(
-        output_domain,
-        (domain.IntegerColumn, domain.UnorderedIntegerColumn),
-    ):
-        return _native_nullable_integer(output_domain)
-    if sentinel is not None:
-        return domain.NullableColumn(output_domain, sentinel)
-    raise NotImplementedError(
-        f'{type(output_domain).__name__} cannot represent the preserved '
-        'missing values. Impute before this transformation.'
-    )
-
-
-def _restore_missing(output_domain, observed, missing):
-    observed_positions = np.flatnonzero(~missing)
-    observed = np.asarray(observed)
-    if observed.shape[:1] != (observed_positions.size,):
-        raise ValueError(
-            'A missing-preserving transformation must retain the row count.'
-        )
-
-    if isinstance(output_domain, domain.NullableColumn):
-        result = np.empty(missing.size, dtype=object)
-        result[:] = output_domain.missing_value
-        result[observed_positions] = observed
-        return result
-
-    result = np.empty(missing.size, dtype=object)
-    result[:] = output_domain.missing_value
-    result[observed_positions] = observed
-    if isinstance(output_domain, domain.PandasCategoricalColumn):
-        return pd.Categorical(result, dtype=output_domain.dtype)
-    if isinstance(output_domain.dtype, ExtensionDtype):
-        return pd.array(result, dtype=output_domain.dtype)
-
-    dtype = output_domain.dtype
-    if dtype is None or not pd.api.types.is_float_dtype(dtype):
-        dtype = np.dtype(np.float64)
-    return np.asarray(result, dtype=dtype)
-
-
-def _rebuild_nullable(template, value_domain):
-    if isinstance(template, domain.NullableColumn):
-        return template.with_value_domain(value_domain)
-    return value_domain.with_nullable(True)
 
 
 @dataclass
@@ -111,7 +41,9 @@ class MissingAwareTransformation(Transformation):
                 random_state=random_state,
             )
         values = np.asarray(values)
-        missing = self.input_domain.is_missing(values)
+        input_missing = active_missing_adapter(self.input_domain)
+        output_missing = active_missing_adapter(self.output_domain)
+        missing = input_missing.mask(values)
         observed = values[~missing]
         if observed.size == 0:
             transformed = np.empty(0)
@@ -120,35 +52,32 @@ class MissingAwareTransformation(Transformation):
                 observed,
                 random_state=random_state,
             )
-        return _restore_missing(self.output_domain, transformed, missing)
+        return output_missing.restore(transformed, missing)
 
     @property
     def output_domain(self):
         return self.target_domain
 
     def restrict_output_domain(self, output_domain):
-        inner_output = _value_domain(output_domain)
-        inner = self.transformation.restrict_output_domain(inner_output)
-        input_domain = _rebuild_nullable(
-            self.input_domain,
-            inner.input_domain,
+        output_missing = active_missing_adapter(output_domain)
+        input_missing = active_missing_adapter(self.input_domain)
+        inner = self.transformation.restrict_output_domain(
+            output_missing.value_domain,
         )
+        input_domain = input_missing.rewrap(inner.input_domain)
         return MissingAwareTransformation(input_domain, inner, output_domain)
 
     def restrict_input_domain(self, input_domain):
-        inner_input = _value_domain(input_domain)
-        inner = self.transformation.restrict_input_domain(inner_input)
-        sentinel = (
-            input_domain.missing_value
-            if isinstance(input_domain, domain.NullableColumn)
-            else None
+        input_missing = active_missing_adapter(input_domain)
+        inner = self.transformation.restrict_input_domain(
+            input_missing.value_domain,
         )
-        output_domain = _nullable_output(inner.output_domain, sentinel)
+        output_domain = input_missing.output_domain(inner.output_domain)
         return MissingAwareTransformation(input_domain, inner, output_domain)
 
     def pushforward_distribution(self, distribution):
         pushed = self.transformation.pushforward_distribution(distribution)
-        if not isinstance(self.output_domain, domain.NullableColumn):
+        if active_missing_adapter(self.output_domain).native:
             try:
                 pushed.domain = self.output_domain
             except AttributeError:
@@ -164,7 +93,7 @@ class MissingAwareTransformation(Transformation):
             distribution,
             **options,
         )
-        if not isinstance(self.input_domain, domain.NullableColumn):
+        if active_missing_adapter(self.input_domain).native:
             try:
                 pulled.domain = self.input_domain
             except AttributeError:
@@ -175,15 +104,11 @@ class MissingAwareTransformation(Transformation):
         resolved = self.transformation.resolve(**options)
         if resolved is self.transformation:
             return self
-        sentinel = (
-            self.input_domain.missing_value
-            if isinstance(self.input_domain, domain.NullableColumn)
-            else None
-        )
+        missing = active_missing_adapter(self.input_domain)
         return MissingAwareTransformation(
             self.input_domain,
             resolved,
-            _nullable_output(resolved.output_domain, sentinel),
+            missing.output_domain(resolved.output_domain),
         )
 
     def __getattr__(self, name):
@@ -192,12 +117,8 @@ class MissingAwareTransformation(Transformation):
 
 def lift_transformation(transformation, input_domain):
     """Lift a fitted scalar transformation over missing input values."""
-    sentinel = (
-        input_domain.missing_value
-        if isinstance(input_domain, domain.NullableColumn)
-        else None
-    )
-    output_domain = _nullable_output(transformation.output_domain, sentinel)
+    missing = active_missing_adapter(input_domain)
+    output_domain = missing.output_domain(transformation.output_domain)
     lifted = MissingAwareTransformation(
         input_domain,
         transformation,
@@ -213,26 +134,6 @@ def lift_transformation(transformation, input_domain):
     return lifted
 
 
-def _replace_missing(input_domain, values, fill_value):
-    missing = input_domain.is_missing(values)
-    if not isinstance(input_domain, domain.NullableColumn):
-        if isinstance(input_domain.dtype, ExtensionDtype):
-            return pd.Series(
-                values,
-                dtype=input_domain.dtype,
-                copy=True,
-            ).fillna(fill_value).array
-
-    if isinstance(values, (pd.Series, pd.api.extensions.ExtensionArray)):
-        result = pd.Series(values, copy=True)
-        result.iloc[np.flatnonzero(missing)] = fill_value
-        return result.array
-
-    result = np.array(values, copy=True)
-    result[missing] = fill_value
-    return result
-
-
 @dataclass
 class Impute(Transformation):
     fill_value: object
@@ -240,28 +141,31 @@ class Impute(Transformation):
     is_lossy: ClassVar[bool] = True
 
     def __post_init__(self):
-        if not self.input_domain.is_nullable:
+        missing = active_missing_adapter(self.input_domain)
+        if missing is None:
             raise TypeError('Impute requires a nullable input domain.')
-        is_null_fill = pd.isna(self.fill_value)
-        if not isinstance(is_null_fill, (bool, np.bool_)):
-            raise TypeError('The imputation value must be a scalar.')
-        if is_null_fill or self.input_domain.is_missing([self.fill_value])[0]:
+        if (
+            domain._is_missing_scalar(self.fill_value)
+            or missing.mask([self.fill_value])[0]
+        ):
             raise ValueError('The imputation value must not be missing.')
-        _value_domain(self.input_domain).validate([self.fill_value])
+        missing.value_domain.validate([self.fill_value])
 
     def apply(self, values, random_state=None):
-        return _replace_missing(self.input_domain, values, self.fill_value)
+        missing = active_missing_adapter(self.input_domain)
+        return missing.replace(values, self.fill_value)
 
     @property
     def output_domain(self):
-        return _value_domain(self.input_domain)
+        return active_missing_adapter(self.input_domain).value_domain
 
     def restrict_output_domain(self, output_domain):
-        input_domain = _rebuild_nullable(self.input_domain, output_domain)
+        missing = active_missing_adapter(self.input_domain)
+        input_domain = missing.rewrap(output_domain)
         return Impute(input_domain, self.fill_value)
 
     def restrict_input_domain(self, input_domain):
-        if not input_domain.is_nullable:
+        if active_missing_adapter(input_domain) is None:
             raise TypeError('Restricted imputation input must remain nullable.')
         return Impute(input_domain, self.fill_value)
 
@@ -272,11 +176,12 @@ class MissingIndicator(Transformation):
     is_lossy: ClassVar[bool] = True
 
     def __post_init__(self):
-        if not self.input_domain.is_nullable:
+        if active_missing_adapter(self.input_domain) is None:
             raise TypeError('MissingIndicator requires a nullable input domain.')
 
     def apply(self, values, random_state=None):
-        return self.input_domain.is_missing(values).astype(np.uint8)
+        missing = active_missing_adapter(self.input_domain)
+        return missing.mask(values).astype(np.uint8)
 
     @property
     def output_domain(self):

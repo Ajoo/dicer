@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING, NamedTuple, Any
 
 import numpy as np
 
+from dicer import domain as d
 from dicer.domain import Column, Frame
+from dicer.missing import (
+    active_missing_adapter,
+    assume_missing,
+    infer_missing,
+)
 
 if TYPE_CHECKING:
     from dicer.transform._base import Transformation
@@ -64,60 +70,10 @@ class Descriptor:
 class ColumnAssumptions(Descriptor):
     def missing(self, value=_MISSING_VALUE_UNSET):
         """Allow native missing values or declare an explicit sentinel."""
-        from dicer.domain import (
-            FiniteColumn,
-            NullableColumn,
-            PandasCategoricalColumn,
-            _is_missing_scalar,
-            missing_values_equal,
-        )
-
         if value is _MISSING_VALUE_UNSET:
-            if isinstance(self.domain, NullableColumn):
-                nullable = self.domain
-            elif self.domain.supports_native_missing:
-                nullable = self.domain.with_nullable(True)
-            else:
-                raise TypeError(
-                    f'{type(self.domain).__name__} requires an explicit '
-                    'missing value.'
-                )
-            return self._finalize_assume(nullable)
-
-        _is_missing_scalar(value)
-
-        if isinstance(self.domain, NullableColumn):
-            if not missing_values_equal(self.domain.missing_value, value):
-                raise ValueError(
-                    'Column already has a different missing value: '
-                    f'{self.domain.missing_value!r}.'
-                )
-            nullable = self.domain
+            nullable = assume_missing(self.domain)
         else:
-            value_domain = self.domain
-            if value_domain.supports_native_missing:
-                if missing_values_equal(value, value_domain.missing_value):
-                    return self._finalize_assume(
-                        value_domain.with_nullable(True)
-                    )
-                if isinstance(value_domain, PandasCategoricalColumn):
-                    raise ValueError(
-                        'Pandas categorical columns have a native missing '
-                        'representation. To treat a category as missing, use '
-                        '.transform.as_missing_value(value).'
-                    )
-                raise ValueError(
-                    'This column type already has a native missing '
-                    'representation and cannot declare a second sentinel.'
-                )
-            if isinstance(value_domain, FiniteColumn):
-                try:
-                    index = value_domain.index(value)
-                except (TypeError, ValueError):
-                    index = -1
-                if index >= 0:
-                    value_domain = value_domain.without_value(value)
-            nullable = NullableColumn(value_domain, value)
+            nullable = assume_missing(self.domain, value)
         return self._finalize_assume(nullable)
 
     def missing_value(self, value=_MISSING_VALUE_UNSET):
@@ -137,31 +93,15 @@ class ColumnInferences(Descriptor):
 
     def _get_data(self, data=None):
         data = np.asarray(self._get_raw_data(data))
-        if not self.domain.is_nullable:
+        adapter = active_missing_adapter(self.domain)
+        if adapter is None:
             return data
-        missing = self.domain.is_missing(data)
-        return data[~missing]
+        return data[~adapter.mask(data)]
 
     def missing(self, data=None):
         """Infer whether a native or declared missing value occurs in data."""
-        from dicer.domain import NullableColumn
-
         data = self._get_raw_data(data)
-        if isinstance(self.domain, NullableColumn):
-            inferred = (
-                self.domain
-                if np.any(self.domain.is_missing(data))
-                else self.domain.value_domain
-            )
-        elif self.domain.supports_native_missing:
-            inferred = self.domain.with_nullable(
-                np.any(self.domain.is_missing(data))
-            )
-        else:
-            raise TypeError(
-                f'{type(self.domain).__name__} has no intrinsic missing value '
-                'to infer.'
-            )
+        inferred = infer_missing(self.domain, data)
         return self._finalize_assume(inferred)
 
     def impute(self, strategy='mode', *, data=None):
@@ -204,12 +144,10 @@ def T(transformation_method):
     @wraps(transformation_method)
     def transformation(self: ColumnTransformations, *args, **kwargs):
         input_domain = self.domain
-        construction_domain = input_domain
-        if input_domain.is_nullable:
-            from dicer.domain import NullableColumn
-
-            if not isinstance(input_domain, NullableColumn):
-                construction_domain = input_domain.with_nullable(False)
+        missing = active_missing_adapter(input_domain)
+        construction_domain = (
+            input_domain if missing is None else missing.value_domain
+        )
 
         t = transformation_method(construction_domain, *args, **kwargs)
         if isinstance(t, tuple):
@@ -228,7 +166,7 @@ def T(transformation_method):
                     [t_inv, projection],
                 )
             t = t.with_inverse(t_inv)
-        if input_domain.is_nullable and construction_domain is not input_domain:
+        if missing is not None:
             from dicer.transform.missing import lift_transformation
 
             t = lift_transformation(t, input_domain)
@@ -248,8 +186,9 @@ def I(infer_method):
         if observations:
             primary = np.asarray(self._get_raw_data(data))
             keep = np.ones(len(primary), dtype=bool)
-            if self.domain.is_nullable:
-                keep &= ~self.domain.is_missing(primary)
+            missing = active_missing_adapter(self.domain)
+            if missing is not None:
+                keep &= ~missing.mask(primary)
             aligned = {}
             for name, observation in observations.items():
                 values = np.asarray(observation.values)
@@ -257,8 +196,11 @@ def I(infer_method):
                     raise ValueError(
                         f'{name} observations must align with inference data.'
                     )
-                if observation.domain.is_nullable:
-                    keep &= ~observation.domain.is_missing(values)
+                observation_missing = active_missing_adapter(
+                    observation.domain,
+                )
+                if observation_missing is not None:
+                    keep &= ~observation_missing.mask(values)
                 aligned[name] = values
             data = primary[keep]
             for name, values in aligned.items():
@@ -915,8 +857,6 @@ class FrameAssumptions(FrameDescriptor):
         )
 
     def one_hot(self, categories=None):
-        from dicer import domain as d
-
         def make_domain(physical, dtype):
             labels = physical if categories is None else categories
             if len(labels) != len(physical):
@@ -926,8 +866,6 @@ class FrameAssumptions(FrameDescriptor):
         return self._group(make_domain)
 
     def simplex(self, labels=None, rtol=1e-7, atol=1e-9):
-        from dicer import domain as d
-
         return self._group(lambda physical, dtype: d.SimplexColumn(
             len(physical),
             dtype=dtype,
@@ -937,8 +875,6 @@ class FrameAssumptions(FrameDescriptor):
         ))
 
     def vector(self, labels=None):
-        from dicer import domain as d
-
         return self._group(lambda physical, dtype: d.VectorColumn(
             len(physical),
             dtype=dtype,

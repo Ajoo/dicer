@@ -4,7 +4,9 @@ import numpy as np
 import pandas as pd
 
 from dicer import domain
+from dicer.missing import active_missing_adapter
 from dicer.tracking import ColumnInferences, ObservedColumn, register_infer
+from dicer.transform.missing import lift_transformation
 
 
 def infer_impute(nullable, values, strategy='mode'):
@@ -15,22 +17,19 @@ def infer_impute(nullable, values, strategy='mode'):
         raise ValueError("strategy must be 'mean', 'median', or 'mode'.")
 
     input_domain = nullable.unpack('domain')
-    if not input_domain.is_nullable:
+    missing = active_missing_adapter(input_domain)
+    if missing is None:
         raise TypeError('Imputation requires a nullable input domain.')
 
     values = np.asarray(values)
     if values.ndim != 1:
         raise ValueError('Imputation data must be one-dimensional.')
     input_domain.validate(values)
-    missing = input_domain.is_missing(values)
-    observed = values[~missing]
+    observed = values[~missing.mask(values)]
     if observed.size == 0:
         raise ValueError('Cannot infer imputation from an all-missing column.')
 
-    if isinstance(input_domain, domain.NullableColumn):
-        value_domain = input_domain.value_domain
-    else:
-        value_domain = input_domain.with_nullable(False)
+    value_domain = missing.value_domain
 
     if strategy == 'mean':
         if not isinstance(value_domain, domain.FloatingPointColumn):
@@ -82,8 +81,9 @@ class NullableColumnInferences(ColumnInferences):
             )
 
         def lifted(*args, data=None, **kwargs):
+            missing = active_missing_adapter(self.domain)
             values = np.asarray(self._get_raw_data(data))
-            keep = ~self.domain.is_missing(values)
+            keep = ~missing.mask(values)
             aligned = {}
             for argument, observation in kwargs.items():
                 if not isinstance(observation, ObservedColumn):
@@ -93,8 +93,11 @@ class NullableColumnInferences(ColumnInferences):
                     raise ValueError(
                         f'{argument} observations must align with inference data.'
                     )
-                if observation.domain.is_nullable:
-                    keep &= ~observation.domain.is_missing(observation_values)
+                observation_missing = active_missing_adapter(
+                    observation.domain,
+                )
+                if observation_missing is not None:
+                    keep &= ~observation_missing.mask(observation_values)
                 aligned[argument] = (observation, observation_values)
 
             observed = values[keep]
@@ -107,19 +110,17 @@ class NullableColumnInferences(ColumnInferences):
 
             if isinstance(result, domain.Column):
                 return self._finalize_assume(
-                    self.domain.with_value_domain(result)
+                    missing.rewrap(result)
                 )
 
             result_domain = result.unpack('domain')
             transformation = result.unpack('transformations')
             if transformation is None:
                 return self._finalize_assume(
-                    self.domain.with_value_domain(result_domain)
+                    missing.rewrap(result_domain)
                 )
 
-            from dicer.transform.missing import lift_transformation
-
-            input_domain = self.domain.with_value_domain(
+            input_domain = missing.rewrap(
                 transformation.input_domain
             )
             tracker = self._tracker._with_domain(input_domain)

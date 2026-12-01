@@ -56,36 +56,28 @@ class Column:
 
     @property
     def missing_value(self):
-        if not self.supports_native_missing:
-            raise AttributeError(
-                f'{type(self).__name__} has no native missing value.'
-            )
-        dtype = self.dtype
-        if isinstance(dtype, ExtensionDtype):
-            return dtype.na_value
-        return np.nan
+        from dicer.missing import native_missing_value
+
+        return native_missing_value(self)
 
     def with_nullable(self, nullable=True):
-        if nullable and not self.supports_native_missing:
-            raise TypeError(
-                f'{type(self).__name__} cannot represent missing values natively.'
-            )
-        result = copy(self)
-        result.is_nullable = bool(nullable)
-        return result
+        from dicer.missing import set_native_nullable
+
+        return set_native_nullable(self, nullable)
 
     def is_missing(self, values):
-        if not self.supports_native_missing:
+        from dicer.missing import missing_adapter
+
+        adapter = missing_adapter(self)
+        if adapter is None:
             return np.zeros(np.asarray(values).shape, dtype=bool)
-        return pd.isna(values)
+        return adapter.mask(values)
 
     def observed_values(self, values):
         """Return scalar observations after enforcing this domain's nullability."""
-        values = np.asarray(values)
-        missing = pd.isna(values)
-        if np.any(missing) and not self.is_nullable:
-            raise ValueError('Missing values are not allowed by this domain.')
-        return values[~missing]
+        from dicer.missing import observed_values
+
+        return observed_values(self, values)
 
     @property
     def event_size(self):
@@ -218,18 +210,6 @@ class NullableColumn(Column):
 
     def check_dtype(self, dtype):
         return self.value_domain.check_dtype(dtype)
-
-    def is_missing(self, values):
-        """Return a Boolean mask for this domain's missing element."""
-        if pd.isna(self.missing_value):
-            return pd.isna(values)
-
-        return (
-            pd.Series(values, copy=False)
-            .eq(self.missing_value)
-            .fillna(False)
-            .to_numpy(dtype=bool)
-        )
 
     def validate(self, values) -> None:
         values = np.asarray(values)

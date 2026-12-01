@@ -1,6 +1,7 @@
 from math import floor, ceil, isfinite
 
 from dicer import domain as d
+from dicer.missing import active_missing_adapter
 from dicer.tracking import register_assume, ColumnAssumptions, A
 
 
@@ -133,8 +134,9 @@ class NullableColumnAssumptions(ColumnAssumptions):
 
         def lifted(*args, **kwargs):
             value_domain = method(*args, **kwargs)
+            missing = active_missing_adapter(self.domain)
             return self._finalize_assume(
-                self.domain.with_value_domain(value_domain)
+                missing.rewrap(value_domain)
             )
 
         return lifted

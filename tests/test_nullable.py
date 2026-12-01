@@ -4,6 +4,7 @@ import pytest
 
 from dicer import Column, FrameTracker, NullableColumn
 from dicer import domain as d
+from dicer.missing import active_missing_adapter, missing_adapter
 from dicer.tracking import ColumnTracker
 from dicer.transform.missing import (
     AsMissingValue,
@@ -98,6 +99,16 @@ def test_infer_missing_sets_native_nullable_flag_from_data():
     assert present.is_nullable
 
 
+def test_native_missing_adapter_separates_capability_from_state():
+    column = Column.from_dtype(np.dtype(np.float64)).with_nullable(False)
+    missing = missing_adapter(column)
+
+    assert not missing.enabled
+    assert active_missing_adapter(column) is None
+    assert missing.mask([1.0, np.nan]).tolist() == [False, True]
+    assert missing.set_enabled(True).is_nullable
+
+
 def test_assume_missing_without_value_enables_native_nullability():
     tracker = (
         ColumnTracker.from_series(pd.Series([1.0, 2.0]))
@@ -127,6 +138,10 @@ def test_none_remains_a_valid_explicit_missing_value():
 
     assert isinstance(domain, NullableColumn)
     assert domain.missing_value is None
+
+    output = active_missing_adapter(domain).output_domain(d.GenericColumn(object))
+    assert isinstance(output, NullableColumn)
+    assert output.missing_value is None
 
 
 def test_infer_missing_unwraps_unused_explicit_sentinel():
