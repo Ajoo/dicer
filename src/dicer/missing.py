@@ -13,25 +13,23 @@ from dicer import domain
 _UNSET = object()
 
 
-def native_missing_value(value_domain):
-    if not value_domain.supports_native_missing:
-        raise AttributeError(
-            f'{type(value_domain).__name__} has no native missing value.'
-        )
-    if isinstance(value_domain.dtype, ExtensionDtype):
-        return value_domain.dtype.na_value
-    return np.nan
-
-
-def set_native_nullable(value_domain, enabled=True):
-    if enabled and not value_domain.supports_native_missing:
-        raise TypeError(
-            f'{type(value_domain).__name__} cannot represent missing values '
-            'natively.'
-        )
-    result = copy(value_domain)
-    result.is_nullable = bool(enabled)
-    return result
+def _supports_native_missing(value_domain):
+    if value_domain.event_size != 1:
+        return False
+    if isinstance(value_domain, domain.NullableColumn):
+        return False
+    if isinstance(
+        value_domain,
+        (
+            domain.FloatingPointColumn,
+            domain.FixedPointColumn,
+            domain.PandasCategoricalColumn,
+        ),
+    ):
+        return True
+    if isinstance(value_domain, domain.FiniteOrderedColumn):
+        return pd.api.types.is_float_dtype(value_domain.dtype)
+    return domain._is_pandas_nullable_dtype(value_domain.dtype)
 
 
 def _make_native_nullable(value_domain):
@@ -40,8 +38,9 @@ def _make_native_nullable(value_domain):
             'This transformation cannot preserve a missing scalar in a '
             'structured output.'
         )
-    if value_domain.supports_native_missing:
-        return set_native_nullable(value_domain, True)
+    adapter = missing_adapter(value_domain)
+    if isinstance(adapter, NativeMissing):
+        return adapter.set_enabled(True)
 
     if isinstance(
         value_domain,
@@ -69,17 +68,21 @@ class NativeMissing:
 
     @property
     def value_domain(self):
-        return set_native_nullable(self.domain, False)
+        return self.set_enabled(False)
 
     @property
     def missing_value(self):
-        return native_missing_value(self.domain)
+        if isinstance(self.domain.dtype, ExtensionDtype):
+            return self.domain.dtype.na_value
+        return np.nan
 
     def mask(self, values):
         return pd.isna(values)
 
     def set_enabled(self, enabled):
-        return set_native_nullable(self.domain, enabled)
+        result = copy(self.domain)
+        result.is_nullable = bool(enabled)
+        return result
 
     def rewrap(self, value_domain):
         return _make_native_nullable(value_domain)
@@ -139,7 +142,8 @@ class SentinelMissing:
         return domain.NullableColumn(value_domain, self.missing_value)
 
     def output_domain(self, value_domain):
-        if value_domain.supports_native_missing or isinstance(
+        adapter = missing_adapter(value_domain)
+        if isinstance(adapter, NativeMissing) or isinstance(
             value_domain,
             (domain.IntegerColumn, domain.UnorderedIntegerColumn),
         ):
@@ -162,7 +166,7 @@ def missing_adapter(value_domain):
     """Return the missing representation supported by a domain, if any."""
     if isinstance(value_domain, domain.NullableColumn):
         return SentinelMissing(value_domain)
-    if value_domain.supports_native_missing:
+    if _supports_native_missing(value_domain):
         return NativeMissing(value_domain)
     return None
 

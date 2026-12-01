@@ -10,6 +10,7 @@ from dicer import domain
 from dicer.stats import FiniteSupportDistribution, as_distribution
 from dicer.tracking import ColumnTransformations, T, register_transform
 from dicer.transform._base import Transformation
+from dicer.transform.missing import AsMissingValue
 
 
 def _finite_probabilities(distribution, input_domain):
@@ -299,8 +300,6 @@ class PandasCategoricalTransformations(ColumnTransformations):
 
     @T
     def as_missing_value(input_domain, value):
-        from dicer.transform.missing import AsMissingValue
-
         return AsMissingValue(input_domain, value)
 
     @T

@@ -2,7 +2,6 @@ import numpy as np
 import pandas as pd
 
 from dicer import domain
-from dicer.missing import active_missing_adapter
 from dicer.tracking import (
     ColumnInferences,
     I,
@@ -10,7 +9,7 @@ from dicer.tracking import (
     register_infer,
 )
 from dicer.transform.categorical import CategoryRateEncode, FrequencyEncode
-from dicer.transform.missing import lift_transformation
+from dicer.transform.missing import active_missing_adapter, lift_transformation
 
 
 @register_infer(domain.GenericColumn)

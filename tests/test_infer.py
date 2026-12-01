@@ -114,9 +114,10 @@ class TestClipInference:
         assert transform.output_domain == FloatingPointColumn(
             -1.0,
             1.0,
-        ).with_nullable(True)
-        assert transform.inverse.output_domain == FloatingPointColumn().with_nullable(
-            True
+            nullable=True,
+        )
+        assert transform.inverse.output_domain == FloatingPointColumn(
+            nullable=True,
         )
         np.testing.assert_allclose(
             transform.inverse.left_dist.support(),
@@ -275,7 +276,8 @@ class TestFixedPointInferences:
             2,
             -1.0,
             1.0,
-        ).with_nullable(True)
+            nullable=True,
+        )
         assert isinstance(transform.inverse, MissingAwareTransformation)
         assert isinstance(
             transform.inverse.transformation,
@@ -306,7 +308,8 @@ class TestFixedPointInferences:
         assert transform.output_domain == FloatingPointColumn(
             0.0,
             1.0,
-        ).with_nullable(True)
+            nullable=True,
+        )
         assert isinstance(transform.inverse, MissingAwareTransformation)
         assert isinstance(
             transform.inverse.transformation,
@@ -386,7 +389,8 @@ class TestQuantileTransform:
         assert result.unpack('domain') == FloatingPointColumn(
             0.0,
             1.0,
-        ).with_nullable(True)
+            nullable=True,
+        )
 
     def test_from_explicit_data_kwarg(self, truncexpon_data):
         """infer.to_quantiles(data=...) should work on a bare domain."""
@@ -395,7 +399,8 @@ class TestQuantileTransform:
         assert result.unpack('domain') == FloatingPointColumn(
             0.0,
             1.0,
-        ).with_nullable(True)
+            nullable=True,
+        )
 
     def test_assume_bounds_sets_domain_bounds(self, truncexpon_data):
         """assume_bounds=True should tighten the input domain to [data.min(), data.max()]."""
@@ -694,7 +699,7 @@ def test_zero_digit_fixed_point_inference_preserves_float_representation():
     result = FloatingPointColumn(-2.7, 3.2).infer.fixed_point(data=values)
     assert result.unpack('domain') == FixedPointColumn(0, -2, 3)
     tracked = Tracker.from_series(values).infer.fixed_point()
-    assert tracked.unpack('domain') == FixedPointColumn(0).with_nullable(True)
+    assert tracked.unpack('domain') == FixedPointColumn(0, nullable=True)
     assert tracked.unpack('data').dtype.kind == 'f'
     converted = tracked.transform.to_int()
     converted_domain = converted.unpack('domain')

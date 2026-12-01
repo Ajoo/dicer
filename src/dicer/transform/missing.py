@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from dicer import domain
-from dicer.missing import active_missing_adapter
+from dicer.missing import active_missing_adapter, missing_adapter
 from dicer.tracking import ColumnTransformations, register_transform
 from dicer.transform._base import Transformation
 
@@ -211,11 +211,9 @@ class AsMissingValue(Transformation):
             raise ValueError(
                 f'{self.value!r} is not a category in the input domain.'
             )
-        self._output_domain = (
-            self.input_domain
-            .without_value(self.value)
-            .with_nullable(True)
-        )
+        self._output_domain = missing_adapter(
+            self.input_domain.without_value(self.value),
+        ).set_enabled(True)
 
     def apply(self, values, random_state=None):
         return pd.Categorical(values, dtype=self.output_domain.dtype)

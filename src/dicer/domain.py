@@ -46,26 +46,15 @@ def _is_pandas_nullable_dtype(dtype) -> bool:
         or pd.api.types.is_string_dtype(dtype)
     )
 
+
 class Column:
     cardinality: int # -1 if continuous
     ordered: ClassVar[bool]
     dtype = None
     event_shape: ClassVar[tuple[int, ...]] = ()
     is_nullable: bool = False
-    supports_native_missing: ClassVar[bool] = False
 
-    @property
-    def missing_value(self):
-        from dicer.missing import native_missing_value
-
-        return native_missing_value(self)
-
-    def with_nullable(self, nullable=True):
-        from dicer.missing import set_native_nullable
-
-        return set_native_nullable(self, nullable)
-
-    def is_missing(self, values):
+    def missing_mask(self, values):
         from dicer.missing import missing_adapter
 
         adapter = missing_adapter(self)
@@ -74,7 +63,6 @@ class Column:
         return adapter.mask(values)
 
     def observed_values(self, values):
-        """Return scalar observations after enforcing this domain's nullability."""
         from dicer.missing import observed_values
 
         return observed_values(self, values)
@@ -130,18 +118,12 @@ class NullableColumn(Column):
 
     is_nullable: ClassVar[bool] = True
 
-    @property
-    def missing_value(self):
-        return self._missing_value
-
-    @missing_value.setter
-    def missing_value(self, value):
-        self._missing_value = value
-
     def __init__(self, value_domain: Column, missing_value):
+        from dicer.missing import missing_adapter
+
         if isinstance(value_domain, NullableColumn):
             raise TypeError('value_domain must not itself be nullable.')
-        if value_domain.supports_native_missing:
+        if missing_adapter(value_domain) is not None:
             raise TypeError(
                 f'{type(value_domain).__name__} already has a native missing '
                 'representation; normalize sentinels with as_missing_value.'
@@ -213,7 +195,7 @@ class NullableColumn(Column):
 
     def validate(self, values) -> None:
         values = np.asarray(values)
-        missing = self.is_missing(values)
+        missing = self.missing_mask(values)
         observed = values[~missing]
         if observed.size:
             self.value_domain.validate(observed)
@@ -244,7 +226,7 @@ class NullableColumn(Column):
 
         scalar = np.isscalar(values) or values is pd.NA
         values = np.asarray([values] if scalar else values)
-        missing = self.is_missing(values)
+        missing = self.missing_mask(values)
         indexes = np.full(values.size, self.value_domain.cardinality, dtype=np.intp)
         observed = np.flatnonzero(~missing)
         if observed.size:
@@ -377,10 +359,6 @@ class IntegerColumn(FinitePrecisionMixin, OrderedColumn, MaybeFinite):
     is_continuous: ClassVar[bool] = False
 
     @property
-    def supports_native_missing(self):
-        return _is_pandas_nullable_dtype(self.dtype)
-
-    @property
     def cardinality(self):
         return 1 + self.ub - self.lb
     
@@ -501,8 +479,6 @@ class ContinuousColumn(OrderedColumn):
     
 class FloatingPointColumn(ContinuousColumn):
 
-    supports_native_missing: ClassVar[bool] = True
-
     def __repr__(self):
         return f'float: ({self.lb}, {self.ub})'
 
@@ -511,8 +487,7 @@ class FixedPointColumn(FinitePrecisionMixin, ContinuousColumn):
     decimals: int
     rtol: float = 1e-3
     atol: float = 1e-8
-    supports_native_missing: ClassVar[bool] = True
-
+    
     def __init__(
         self,
         digits,
@@ -569,11 +544,7 @@ class GenericColumn(Column):
 
     def __init__(self, dtype):
         self.dtype = dtype
-        self.is_nullable = self.supports_native_missing
-
-    @property
-    def supports_native_missing(self):
-        return _is_pandas_nullable_dtype(self.dtype)
+        self.is_nullable = _is_pandas_nullable_dtype(dtype)
 
     @staticmethod
     def from_dtype(dtype):
@@ -668,7 +639,6 @@ class FiniteColumn(Column, MaybeFinite):
 
 class PandasCategoricalColumn(FiniteColumn):
     _check_dtype: ClassVar[type] = pd.Categorical
-    supports_native_missing: ClassVar[bool] = True
 
     def __init__(self, dtype: pd.CategoricalDtype, nullable=True):
         self.dtype = dtype
@@ -758,10 +728,6 @@ class FiniteOrderedColumn(FiniteColumn):
         self.is_nullable = bool(nullable)
 
     @property
-    def supports_native_missing(self):
-        return pd.api.types.is_float_dtype(self.dtype)
-
-    @property
     def dtype(self):
         return self.values.dtype
 
@@ -802,13 +768,9 @@ class FiniteUnorderedColumn(FiniteColumn):
         super().__init__(values)
         self.dtype = self.values.dtype if dtype is None else dtype
         if nullable is None:
-            nullable = self.supports_native_missing
+            nullable = _is_pandas_nullable_dtype(self.dtype)
         self.is_nullable = bool(nullable)
         self._index = pd.Index(self.values, tupleize_cols=False)
-
-    @property
-    def supports_native_missing(self):
-        return _is_pandas_nullable_dtype(self.dtype)
 
     def __eq__(self, other):
         matching_values = super().__eq__(other)
@@ -878,7 +840,7 @@ class UnorderedIntegerColumn(FiniteUnorderedColumn):
         if not np.issubdtype(self._numpy_dtype, np.integer):
             raise TypeError('dtype must be an integer dtype.')
         if nullable is None:
-            nullable = self.supports_native_missing
+            nullable = _is_pandas_nullable_dtype(self.dtype)
         self.is_nullable = bool(nullable)
 
     @property

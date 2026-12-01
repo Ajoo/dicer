@@ -35,10 +35,11 @@ def test_native_missing_dtypes_are_nullable_by_default(
     assert not isinstance(column, NullableColumn)
     assert column.is_nullable
     assert column.dtype == dtype
+    native_missing = missing_adapter(column).missing_value
     if missing_value is pd.NA:
-        assert column.missing_value is pd.NA
+        assert native_missing is pd.NA
     else:
-        assert np.isnan(column.missing_value)
+        assert np.isnan(native_missing)
 
 
 def test_numpy_integer_and_object_dtypes_are_not_natively_nullable():
@@ -47,10 +48,10 @@ def test_numpy_integer_and_object_dtypes_are_not_natively_nullable():
 
     assert isinstance(integer, d.IntegerColumn)
     assert not integer.is_nullable
-    assert not integer.supports_native_missing
+    assert missing_adapter(integer) is None
     assert isinstance(objects, d.GenericColumn)
     assert not objects.is_nullable
-    assert not objects.supports_native_missing
+    assert missing_adapter(objects) is None
 
 
 def test_float_series_is_nullable_even_without_nan():
@@ -70,19 +71,22 @@ def test_categorical_dtype_is_directly_nullable():
     assert isinstance(column, d.PandasCategoricalColumn)
     assert column.is_nullable
     assert column.dtype == dtype
-    assert np.isnan(column.missing_value)
+    assert np.isnan(missing_adapter(column).missing_value)
 
 
 def test_native_nullable_validation_masks_missing_values():
     column = Column.from_dtype(pd.Int64Dtype()).with_new_bounds(
         lower_bound=0,
     )
+    values = pd.Series([0, pd.NA, 4], dtype='Int64')
 
-    column.validate(pd.Series([0, pd.NA, 4], dtype='Int64'))
+    assert column.missing_mask(values).tolist() == [False, True, False]
+    assert column.observed_values(values).tolist() == [0, 4]
+    column.validate(values)
     with pytest.raises(ValueError, match='within'):
         column.validate(pd.Series([-1, pd.NA, 4], dtype='Int64'))
 
-    nonnullable = column.with_nullable(False)
+    nonnullable = missing_adapter(column).set_enabled(False)
     with pytest.raises(ValueError, match='Missing values'):
         nonnullable.validate(pd.Series([0, pd.NA], dtype='Int64'))
 
@@ -100,7 +104,7 @@ def test_infer_missing_sets_native_nullable_flag_from_data():
 
 
 def test_native_missing_adapter_separates_capability_from_state():
-    column = Column.from_dtype(np.dtype(np.float64)).with_nullable(False)
+    column = d.FloatingPointColumn(nullable=False)
     missing = missing_adapter(column)
 
     assert not missing.enabled

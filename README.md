@@ -209,17 +209,40 @@ column into a finite, unordered domain with exactly three values.
 
 ### Missing values and imputation
 
-Pandas nullable dtypes such as `Int64`, `Float64`, `boolean`, and `string`
-produce nullable domains with `pd.NA` as their missing value. An ordinary
-floating-point series containing `np.nan` is also treated as nullable. Other
-sentinels are semantic knowledge and must be declared explicitly:
+Pandas nullable dtypes such as `Int64`, `Float64`, `boolean`, and `string`, as
+well as `CategoricalDtype`, are nullable by default and use the dtype's native
+missing value. Floating-point columns are also nullable by default and use
+`NaN`. Nullability is a flag on the ordinary column domain: a pandas
+categorical remains a `PandasCategoricalColumn`, and a nullable integer remains
+an `IntegerColumn`.
+
+Ordinary transformations preserve missing rows whenever their output has a
+defined missing representation. Inferences fit only the observed values, so
+neither operation requires imputation first. A transformation raises when its
+output has no defined missing representation—for example, a nullable scalar
+cannot currently be expanded into a one-hot vector without first resolving
+its missing values.
+
+Use `infer.missing()` when the observed training data should determine whether
+the domain continues to allow missing values:
+
+```python
+tracker = tracker.infer.missing()
+```
+
+This turns nullability off when the column contains no missing values. It is
+never done implicitly from the observed sample. Use `assume.missing()` to
+enable the dtype's native missing representation again.
+
+Other sentinels are semantic knowledge and must be declared explicitly on
+column types without a native missing representation:
 
 ```python
 tracker = (
     FrameTracker.from_dataframe(df)
-    .assume["count"].missing_value(-1)
+    .assume["count"].missing(-1)
     .assume["count"].nonnegative()
-    .assume["status"].missing_value("N/A")
+    .assume["status"].missing("N/A")
     .assume["status"].has_support(["open", "closed"])
 )
 ```
@@ -227,8 +250,19 @@ tracker = (
 Declare the missing value before assumptions that the raw sentinel would
 violate. Those later assumptions apply only to non-missing values.
 
+If an ordinary category in a pandas categorical dtype actually means missing,
+convert it to pandas' native missing representation and remove it from the
+category set:
+
+```python
+tracker = tracker.transform["status"].as_missing_value("N/A")
+```
+
+This is a transformation rather than an assumption because it changes both
+the stored categorical values and their dtype.
+
 Use `transform.impute` for a supplied fill value or `infer.impute` to fit one
-from the observed values:
+from the observed values when the model requires a non-nullable column:
 
 ```python
 tracker = (
@@ -245,7 +279,7 @@ indicator, derive it before replacing the source:
 ```python
 tracker_with_indicator = (
     FrameTracker.from_dataframe(df)
-    .assume["status"].missing_value("N/A")
+    .assume["status"].missing("N/A")
     .assume["status"].has_support(["open", "closed"])
     .transform("status", into="status_missing").missing_indicator()
     .infer["status"].impute("mode")
