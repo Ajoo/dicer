@@ -8,7 +8,10 @@ from dicer import domain
 from dicer.stats import DiscreteGenPareto, ScipyInteger
 from dicer.tracking import ColumnInferences, I, register_infer
 from dicer.transform.integer import IntegerClip
-from dicer.infer.continuous import _validate_tail_probability
+from dicer.infer.continuous import (
+    _validate_num_bins,
+    _validate_tail_probability,
+)
 
 
 def infer_integer_genpareto_tail(
@@ -155,8 +158,6 @@ class IntegerInferences(ColumnInferences):
         Each fitted piece is conditioned separately on every bin it spans.
         Repeated cuts are deduplicated, so num_bins is an upper bound.
         """
-        from dicer.infer.continuous import _validate_num_bins, _validate_tail_probability
-
         _validate_num_bins(num_bins)
         vals = np.asarray(vals)
         if vals.ndim != 1 or vals.size == 0:

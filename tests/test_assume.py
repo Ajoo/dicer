@@ -93,7 +93,7 @@ def test_ordered_domain_constructor_requires_scalar_bounds():
         )
 
 
-@pytest.mark.parametrize('digits', [-1, 1.5])
+@pytest.mark.parametrize('digits', [1.5, -0.5])
 def test_fixed_point_constructor_rejects_invalid_digits(digits):
     with pytest.raises(ValueError, match='digits'):
         FixedPointColumn(digits)

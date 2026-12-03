@@ -10,6 +10,7 @@ from dicer import domain
 from dicer.stats import FiniteSupportDistribution, as_distribution
 from dicer.tracking import ColumnTransformations, T, register_transform
 from dicer.transform._base import Transformation
+from dicer.transform.missing import AsMissingValue
 
 
 def _finite_probabilities(distribution, input_domain):
@@ -128,82 +129,48 @@ class Permutation(Transformation):
 
 
 @dataclass
-class CategoryRateEncode(Transformation):
-    """Map each finite input value to a fitted probability vector."""
+class FiniteMap(Transformation):
+    """Map each value in a finite domain to one output value."""
 
-    rates: np.ndarray
-    labels: tuple | None = None
+    values: np.ndarray
+    target_domain: domain.Column
     is_deterministic: ClassVar[bool] = True
     is_lossy: ClassVar[bool] = True
 
     def __post_init__(self):
-        rates = np.asarray(self.rates, dtype=np.float64)
-        if (
-            rates.ndim != 2
-            or rates.shape[0] != self.input_domain.cardinality
-            or rates.shape[1] == 0
-        ):
-            raise ValueError(
-                'rates must have shape (input cardinality, output dimension), '
-                f'got {rates.shape!r}.'
-            )
-        if self.labels is not None:
-            self.labels = tuple(self.labels)
-        self.output_domain.validate(rates)
-        rates = rates.copy()
-        rates.setflags(write=False)
-        self.rates = rates
-
-    @property
-    def output_domain(self):
-        return domain.SimplexColumn(
-            self.rates.shape[1],
-            dtype=self.rates.dtype,
-            labels=self.labels,
+        values = np.asarray(self.values)
+        expected = (
+            self.input_domain.cardinality,
+            *self.target_domain.event_shape,
         )
-
-    def apply(self, x, random_state=None):
-        indexes = np.asarray(self.input_domain.index(x))
-        if np.any(indexes < 0):
-            raise ValueError('Values must belong to the fitted input domain.')
-        return self.rates[indexes]
-
-
-@dataclass
-class FrequencyEncode(Transformation):
-    """Map unordered integer codes to fitted relative frequencies."""
-
-    frequencies: np.ndarray
-    is_deterministic: ClassVar[bool] = True
-    is_lossy: ClassVar[bool] = True
-
-    def __post_init__(self):
-        frequencies = np.asarray(self.frequencies, dtype=np.float64)
-        expected = (self.input_domain.cardinality,)
-        if frequencies.shape != expected:
+        if values.shape != expected:
             raise ValueError(
-                f'frequencies must have shape {expected!r}, got '
-                f'{frequencies.shape!r}.'
+                f'mapped values must have shape {expected!r}, got '
+                f'{values.shape!r}.'
             )
-        if np.any(~np.isfinite(frequencies)) or np.any(frequencies < 0):
-            raise ValueError('frequencies must be finite and nonnegative.')
-        frequencies = frequencies.copy()
-        frequencies.setflags(write=False)
-        self.frequencies = frequencies
+        self.target_domain.validate(values)
+        values = values.copy()
+        values.setflags(write=False)
+        self.values = values
 
     @property
     def output_domain(self):
-        return domain.FiniteOrderedColumn(np.unique(self.frequencies))
+        return self.target_domain
 
     def apply(self, x, random_state=None):
         indexes = np.asarray(self.input_domain.index(x))
         if np.any(indexes < 0):
             raise ValueError('Values must belong to the fitted input domain.')
-        return self.frequencies[indexes]
+        return self.values[indexes]
 
     def pushforward_distribution(self, distribution):
+        if not self.output_domain.finite or self.output_domain.event_size != 1:
+            raise NotImplementedError(
+                'FiniteMap distribution pushforward requires finite scalar '
+                'outputs.'
+            )
         probabilities = _finite_probabilities(distribution, self.input_domain)
-        output_indexes = self.output_domain.index(self.frequencies)
+        output_indexes = self.output_domain.index(self.values)
         output_probabilities = np.zeros(
             (*probabilities.shape[:-1], self.output_domain.cardinality),
             dtype=np.float64,
@@ -239,17 +206,22 @@ def _recode_pair(input_domain, output_domain):
         FiniteRecode(input_domain, output_domain),
         FiniteRecode(output_domain, input_domain),
     )
-
-
-
 def _encoded_domain(input_domain):
     if input_domain.ordered:
         return domain.IntegerColumn(0, input_domain.cardinality - 1)
     return domain.UnorderedIntegerColumn(input_domain.cardinality)
 
 
+@register_transform(domain.FiniteColumn)
+class FiniteTransformations(ColumnTransformations):
+
+    @T
+    def map(input_domain, values, output_domain):
+        return FiniteMap(input_domain, values, output_domain)
+
+
 @register_transform(domain.FiniteUnorderedColumn)
-class FiniteUnorderedTransformations(ColumnTransformations):
+class FiniteUnorderedTransformations(FiniteTransformations):
 
     @T
     def to_categorical(input_domain, ordered=False):
@@ -257,7 +229,10 @@ class FiniteUnorderedTransformations(ColumnTransformations):
             categories=input_domain.values,
             ordered=ordered,
         )
-        output_domain = domain.PandasCategoricalColumn(dtype)
+        output_domain = domain.PandasCategoricalColumn(
+            dtype,
+            nullable=input_domain.is_nullable,
+        )
         return _recode_pair(input_domain, output_domain)
 
     @T
@@ -292,7 +267,11 @@ class UnorderedIntegerTransformations(FiniteUnorderedTransformations):
 
 
 @register_transform(domain.PandasCategoricalColumn)
-class PandasCategoricalTransformations(ColumnTransformations):
+class PandasCategoricalTransformations(FiniteTransformations):
+
+    @T
+    def as_missing_value(input_domain, value):
+        return AsMissingValue(input_domain, value)
 
     @T
     def encode(input_domain):
@@ -322,6 +301,7 @@ class OneHotTransformations(SimplexTransformations):
     @T
     def to_categorical(input_domain, ordered=False):
         output_domain = domain.PandasCategoricalColumn(
-            pd.CategoricalDtype(input_domain.categories, ordered=ordered)
+            pd.CategoricalDtype(input_domain.categories, ordered=ordered),
+            nullable=input_domain.is_nullable,
         )
         return _recode_pair(input_domain, output_domain)

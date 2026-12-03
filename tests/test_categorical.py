@@ -72,6 +72,21 @@ def test_unordered_integer_column_is_the_unordered_index_set():
         domain.validate([0, 3])
 
 
+def test_finite_map_uses_values_in_domain_order():
+    input_domain = d.FiniteUnorderedColumn(['low', 'high'])
+    output_domain = d.FiniteOrderedColumn([0.25, 0.75])
+    mapped_domain, transformation = input_domain.transform.map(
+        [0.25, 0.75],
+        output_domain,
+    ).unpack()
+
+    assert mapped_domain == output_domain
+    np.testing.assert_allclose(
+        transformation(['high', 'low']),
+        [0.75, 0.25],
+    )
+
+
 def test_to_categorical_is_lossless_and_retains_requested_order_flag():
     input_domain = d.FiniteUnorderedColumn(['low', 'high'], dtype=object)
 
@@ -148,10 +163,18 @@ def test_unordered_categorical_workflow_can_promote_codes_as_ordered():
     )
 
     encoded = input_domain.transform.encode()
-    assert encoded.unpack('domain') == d.UnorderedIntegerColumn(2)
+    encoded_domain = encoded.unpack('domain')
+    assert isinstance(encoded_domain, d.UnorderedIntegerColumn)
+    assert encoded_domain.cardinality == 2
+    assert encoded_domain.dtype == pd.Int64Dtype()
+    assert encoded_domain.is_nullable
 
     ordered = encoded.transform.as_ordered()
-    assert ordered.unpack('domain') == d.IntegerColumn(0, 1)
+    ordered_domain = ordered.unpack('domain')
+    assert isinstance(ordered_domain, d.IntegerColumn)
+    assert (ordered_domain.lb, ordered_domain.ub) == (0, 1)
+    assert ordered_domain.dtype == pd.Int64Dtype()
+    assert ordered_domain.is_nullable
     np.testing.assert_array_equal(
         ordered.transformations(pd.Categorical(
             ['high', 'low'],
@@ -172,6 +195,7 @@ def test_frame_categorical_encode_permute_as_ordered_replays_full_pipeline():
 
     fit = (
         FrameTracker.from_dataframe(train)
+        .infer['grade'].impute('mode')
         .transform['grade'].encode()
         .transform['grade'].permute([1, 0])
         .transform['grade'].as_ordered()
@@ -237,6 +261,7 @@ def test_frame_rank_by_frequency_fits_and_replays_categorical_ranking():
 
     fit = (
         FrameTracker.from_dataframe(train)
+        .infer['grade'].impute('mode')
         .transform['grade'].encode()
         .infer['grade'].rank_by_frequency(ascending=True)
         .finish()
@@ -299,6 +324,7 @@ def test_frame_frequency_encode_fits_and_replays_categorical_frequencies():
 
     fit = (
         FrameTracker.from_dataframe(train)
+        .infer['category'].impute('mode')
         .transform['category'].encode()
         .infer['category'].frequency_encode()
         .finish()
@@ -543,7 +569,10 @@ def test_ordered_categorical_encode_produces_ordered_distribution():
     encoded = transformation.pushforward_distribution(source)
 
     assert isinstance(encoded, FiniteOrderedSupportDistribution)
-    assert encoded_domain == d.IntegerColumn(0, 1)
+    assert isinstance(encoded_domain, d.IntegerColumn)
+    assert (encoded_domain.lb, encoded_domain.ub) == (0, 1)
+    assert encoded_domain.dtype == pd.Int64Dtype()
+    assert encoded_domain.is_nullable
     assert encoded.domain == encoded_domain
     np.testing.assert_allclose(encoded.probabilities, [0.4, 0.6])
 

@@ -430,6 +430,7 @@ class FiniteDomain(d.MaybeFinite, d.Column):
 #     return np.where(i[...,0]==-1, 0., ai)
 
 def _take_over_last(a, i):
+    i = np.asarray(i)
     ai = np.take_along_axis(*np.broadcast_arrays(a, i[..., None]), axis=-1)
     return np.where(i==-1, 0., ai[..., 0])
 

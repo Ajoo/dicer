@@ -49,12 +49,18 @@ def test_frame_bounds_after_to_int_replay_and_validate():
            .infer(continuous=True).fixed_point()
            .transform(continuous=True).to_int()
            .infer().lb().infer().ub().finish())
-    assert fit.transformation.input_domain['x'] == FixedPointColumn(0, 1, 3)
-    assert fit.transformation.output_domain['y'] == IntegerColumn(5, 7)
+    input_x = fit.transformation.input_domain['x']
+    assert isinstance(input_x, FixedPointColumn)
+    assert (input_x.decimals, input_x.lb, input_x.ub) == (0, 1, 3)
+    assert input_x.is_nullable
+    output_y = fit.transformation.output_domain['y']
+    assert isinstance(output_y, IntegerColumn)
+    assert (output_y.lb, output_y.ub) == (5, 7)
+    assert output_y.is_nullable
     pd.testing.assert_frame_equal(fit.transformation.apply(source), fit.data)
     with pytest.raises(ValueError):
         fit.transformation.validate(pd.DataFrame({'x': [0.], 'y': [5.]}))
-    assert fit.transformation['x'].input_domain == FixedPointColumn(0, 1, 3)
+    assert fit.transformation['x'].input_domain == input_x
 
 
 def test_derived_field_restriction_updates_sibling_conversions():
@@ -90,7 +96,10 @@ def test_unsupported_multi_column_inference_is_atomic():
                .transform['y'].affine(2., 0.))
     with pytest.raises(NotImplementedError, match='cannot propagate'):
         tracker.infer().lb()
-    assert tracker.unpack('domain')['x'] == IntegerColumn()
+    output_x = tracker.unpack('domain')['x']
+    assert isinstance(output_x, IntegerColumn)
+    assert (output_x.lb, output_x.ub) == (-np.inf, np.inf)
+    assert output_x.is_nullable
     tracker.finish()
 
 

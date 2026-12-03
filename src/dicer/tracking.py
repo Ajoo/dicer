@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING, NamedTuple, Any
 
 import numpy as np
 
+from dicer import domain as d
 from dicer.domain import Column, Frame
+from dicer.missing import (
+    active_missing_adapter,
+    assume_missing,
+    infer_missing,
+)
 
 if TYPE_CHECKING:
     from dicer.transform._base import Transformation
@@ -18,6 +24,9 @@ if TYPE_CHECKING:
 class FitResult(NamedTuple):
     data: Any | None
     transformation: Transformation | FrameTransformation
+
+
+_MISSING_VALUE_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -59,24 +68,63 @@ class Descriptor:
 
 
 class ColumnAssumptions(Descriptor):
-    pass
+    def missing(self, value=_MISSING_VALUE_UNSET):
+        """Allow native missing values or declare an explicit sentinel."""
+        if value is _MISSING_VALUE_UNSET:
+            nullable = assume_missing(self.domain)
+        else:
+            nullable = assume_missing(self.domain, value)
+        return self._finalize_assume(nullable)
+
+    def missing_value(self, value=_MISSING_VALUE_UNSET):
+        """Backward-compatible alias for :meth:`missing`."""
+        return self.missing(value)
 
 
 class ColumnInferences(Descriptor):
-    def _get_data(self, data=None):
+    def _get_raw_data(self, data=None):
         if data is not None:
             return data
         if self._tracker is not None and self._tracker._tracked_data is not None:
-            return np.asarray(self._tracker._tracked_data)
+            return self._tracker._tracked_data
         raise ValueError(
             "No data provided. Pass `data=` or use a tracker with tracked data."
         )
+
+    def _get_data(self, data=None):
+        data = np.asarray(self._get_raw_data(data))
+        adapter = active_missing_adapter(self.domain)
+        if adapter is None:
+            return data
+        return data[~adapter.mask(data)]
+
+    def missing(self, data=None):
+        """Infer whether a native or declared missing value occurs in data."""
+        data = self._get_raw_data(data)
+        inferred = infer_missing(self.domain, data)
+        return self._finalize_assume(inferred)
+
+    def impute(self, strategy='mode', *, data=None):
+        from dicer.infer.missing import infer_impute
+
+        values = self._get_raw_data(data)
+        return infer_impute(self._domain_or_tracker, values, strategy)
 
 
 class ColumnTransformations(Descriptor):
     def _inverse_projection(self, other_domain):
         assert self.domain == other_domain
         return None
+
+    def impute(self, fill_value):
+        from dicer.transform.missing import Impute
+
+        return self._finalize_transform(Impute(self.domain, fill_value))
+
+    def missing_indicator(self):
+        from dicer.transform.missing import MissingIndicator
+
+        return self._finalize_transform(MissingIndicator(self.domain))
 
 
 # ----------  Decorators for methods of Descriptor Classes ------------
@@ -95,11 +143,20 @@ def A(assumption):
 def T(transformation_method):
     @wraps(transformation_method)
     def transformation(self: ColumnTransformations, *args, **kwargs):
-        t = transformation_method(self.domain, *args, **kwargs)
+        input_domain = self.domain
+        missing = active_missing_adapter(input_domain)
+        construction_domain = (
+            input_domain if missing is None else missing.value_domain
+        )
+
+        t = transformation_method(construction_domain, *args, **kwargs)
         if isinstance(t, tuple):
             assert len(t) == 2
             t, t_inv = t
-            projection = self._inverse_projection(t_inv.output_domain)
+            projection_owner = type(self)(construction_domain)
+            projection = projection_owner._inverse_projection(
+                t_inv.output_domain
+            )
             if projection is not None:
                 from dicer.transform._base import ConfigurableSeriesTransformation
 
@@ -109,6 +166,10 @@ def T(transformation_method):
                     [t_inv, projection],
                 )
             t = t.with_inverse(t_inv)
+        if missing is not None:
+            from dicer.transform.missing import lift_transformation
+
+            t = lift_transformation(t, input_domain)
         return self._finalize_transform(t)
 
     return transformation
@@ -117,7 +178,39 @@ def T(transformation_method):
 def I(infer_method):
     @wraps(infer_method)
     def inference(self: ColumnInferences, *args, data=None, **kwargs):
-        data = self._get_data(data)
+        observations = {
+            name: value
+            for name, value in kwargs.items()
+            if isinstance(value, ObservedColumn)
+        }
+        if observations:
+            primary = np.asarray(self._get_raw_data(data))
+            keep = np.ones(len(primary), dtype=bool)
+            missing = active_missing_adapter(self.domain)
+            if missing is not None:
+                keep &= ~missing.mask(primary)
+            aligned = {}
+            for name, observation in observations.items():
+                values = np.asarray(observation.values)
+                if len(values) != len(primary):
+                    raise ValueError(
+                        f'{name} observations must align with inference data.'
+                    )
+                observation_missing = active_missing_adapter(
+                    observation.domain,
+                )
+                if observation_missing is not None:
+                    keep &= ~observation_missing.mask(values)
+                aligned[name] = values
+            data = primary[keep]
+            for name, values in aligned.items():
+                observation = observations[name]
+                kwargs[name] = ObservedColumn(
+                    observation.domain,
+                    values[keep],
+                )
+        else:
+            data = self._get_data(data)
         return infer_method(self._domain_or_tracker, data, *args, **kwargs)
 
     return inference
@@ -152,6 +245,11 @@ def register_assume(domain_cls):
         return descriptor_cls
 
     return decorator
+
+
+# Every column can first declare a missing value. More specific assumption
+# descriptors registered later inherit this method.
+register_assume(Column)(ColumnAssumptions)
 
 
 def register_infer(domain_cls):
@@ -245,7 +343,7 @@ class Tracker:
         except AttributeError:
             vals = np.asarray(series)
 
-        domain = Column.from_dtype(vals.dtype)
+        domain = Column.from_series(vals)
         return ColumnTracker(domain, vals)
     
     @staticmethod
@@ -254,7 +352,7 @@ class Tracker:
     
     @staticmethod
     def from_dataframe(df):
-        domain = Frame.from_dtypes(df.dtypes)
+        domain = Frame.from_dataframe(df)
         return FrameTracker(domain, df.copy(deep=True))
     
 
@@ -641,7 +739,7 @@ class FrameDescriptor(Descriptor):
 
     def __call__(self, name=None, *,
                  pattern=None,
-                 continuous=None, ordered=None, bounded=None,
+                 continuous=None, ordered=None, nullable=None, bounded=None,
                  bounded_left=None, bounded_right=None, finite=None,
                  min_cardinality=None, max_cardinality=None,
                  min_decimals=None, max_decimals=None,
@@ -660,6 +758,8 @@ class FrameDescriptor(Descriptor):
             If given, select only columns where ``is_continuous`` matches.
         ordered : bool, optional
             If given, select only columns where ``is_ordered`` matches.
+        nullable : bool, optional
+            If given, select only columns where ``is_nullable`` matches.
         bounded : bool, optional
             If given, select only columns where ``is_bounded`` matches.
         bounded_left : bool, optional
@@ -695,6 +795,7 @@ class FrameDescriptor(Descriptor):
         for prop, val in [
             ('continuous', continuous),
             ('ordered', ordered),
+            ('nullable', nullable),
             ('bounded', bounded),
             ('bounded_left', bounded_left),
             ('bounded_right', bounded_right),
@@ -756,8 +857,6 @@ class FrameAssumptions(FrameDescriptor):
         )
 
     def one_hot(self, categories=None):
-        from dicer import domain as d
-
         def make_domain(physical, dtype):
             labels = physical if categories is None else categories
             if len(labels) != len(physical):
@@ -767,8 +866,6 @@ class FrameAssumptions(FrameDescriptor):
         return self._group(make_domain)
 
     def simplex(self, labels=None, rtol=1e-7, atol=1e-9):
-        from dicer import domain as d
-
         return self._group(lambda physical, dtype: d.SimplexColumn(
             len(physical),
             dtype=dtype,
@@ -778,8 +875,6 @@ class FrameAssumptions(FrameDescriptor):
         ))
 
     def vector(self, labels=None):
-        from dicer import domain as d
-
         return self._group(lambda physical, dtype: d.VectorColumn(
             len(physical),
             dtype=dtype,
