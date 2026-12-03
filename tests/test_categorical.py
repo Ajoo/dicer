@@ -72,6 +72,21 @@ def test_unordered_integer_column_is_the_unordered_index_set():
         domain.validate([0, 3])
 
 
+def test_finite_map_uses_values_in_domain_order():
+    input_domain = d.FiniteUnorderedColumn(['low', 'high'])
+    output_domain = d.FiniteOrderedColumn([0.25, 0.75])
+    mapped_domain, transformation = input_domain.transform.map(
+        [0.25, 0.75],
+        output_domain,
+    ).unpack()
+
+    assert mapped_domain == output_domain
+    np.testing.assert_allclose(
+        transformation(['high', 'low']),
+        [0.75, 0.25],
+    )
+
+
 def test_to_categorical_is_lossless_and_retains_requested_order_flag():
     input_domain = d.FiniteUnorderedColumn(['low', 'high'], dtype=object)
 
