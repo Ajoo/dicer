@@ -48,7 +48,7 @@ def _is_pandas_nullable_dtype(dtype) -> bool:
 
 
 class Column:
-    cardinality: int # -1 if continuous
+    cardinality: ClassVar[int] = -1
     ordered: ClassVar[bool]
     dtype = None
     event_shape: ClassVar[tuple[int, ...]] = ()
@@ -137,7 +137,7 @@ class NullableColumn(Column):
         self.missing_value = missing_value
         self.dtype = value_domain.dtype
 
-        if getattr(value_domain, 'finite', False):
+        if value_domain.finite:
             try:
                 index = value_domain.index(missing_value)
             except (TypeError, ValueError):
@@ -178,13 +178,11 @@ class NullableColumn(Column):
 
     @property
     def cardinality(self):
-        if not getattr(self.value_domain, 'finite', False):
-            return -1
         return self.value_domain.cardinality
 
     @property
     def finite(self):
-        return bool(getattr(self.value_domain, 'finite', False))
+        return self.value_domain.finite
 
     @property
     def is_finite(self):
@@ -655,9 +653,15 @@ class PandasCategoricalColumn(FiniteColumn):
 
         return y
     
-    # TODO: test this
     def at(self, index):
-        return pd.Categorical.from_codes(index, dtype=self.dtype)
+        scalar = np.isscalar(index)
+        indexes = np.asarray([index] if scalar else index)
+        if not np.issubdtype(indexes.dtype, np.integer):
+            raise TypeError('Indexes must be integers.')
+        if np.any((indexes < 0) | (indexes >= self.cardinality)):
+            raise ValueError('Indexes must lie in [0, cardinality).')
+        values = pd.Categorical.from_codes(indexes, dtype=self.dtype)
+        return values[0] if scalar else values
 
     def without_value(self, value):
         index = self.index(value)

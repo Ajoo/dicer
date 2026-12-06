@@ -72,7 +72,7 @@ class FiniteColumnInferences(ColumnInferences):
             raise ValueError('Primary and outcome observations must be aligned.')
         input_domain.validate(vals)
         outcome.domain.validate(outcome_vals)
-        if not getattr(outcome.domain, 'finite', False):
+        if not outcome.domain.finite:
             raise TypeError('conditional_rates outcome must have finite support.')
 
         input_indexes = np.asarray(input_domain.index(vals), dtype=np.intp)

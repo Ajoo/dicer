@@ -59,6 +59,15 @@ def test_finite_unordered_column_preserves_codebook_order():
     assert tuple_domain.index(('blue', 2)) == 1
 
 
+def test_pandas_categorical_column_at_accepts_scalar_and_array_indexes():
+    domain = d.PandasCategoricalColumn(
+        pd.CategoricalDtype(['low', 'high'], ordered=True),
+    )
+
+    assert domain.at(1) == 'high'
+    assert domain.at([1, 0]).tolist() == ['high', 'low']
+
+
 def test_unordered_integer_column_is_the_unordered_index_set():
     domain = d.UnorderedIntegerColumn(3)
 

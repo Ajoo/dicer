@@ -261,13 +261,14 @@ tracker = tracker.transform["status"].as_missing_value("N/A")
 This is a transformation rather than an assumption because it changes both
 the stored categorical values and their dtype.
 
-Use `transform.impute` for a supplied fill value or `infer.impute` to fit one
-from the observed values when the model requires a non-nullable column:
+Use `transform.fill_missing` for a supplied fill value or `infer.impute` to
+fit one from the observed values when the model requires a non-nullable
+column:
 
 ```python
 tracker = (
     tracker
-    .transform["count"].impute(0)
+    .transform["count"].fill_missing(0)
     .infer["status"].impute("mode")
 )
 ```
@@ -286,9 +287,9 @@ tracker_with_indicator = (
 )
 ```
 
-Imputation is deterministic but lossy: an imputed value and a genuine value
-equal to the fill value cannot be distinguished afterward. Distribution
-pullback through imputation is therefore unsupported without an explicit
+Filling missing values is deterministic but lossy: a filled value and a
+genuine value equal to it cannot be distinguished afterward. Distribution
+pullback through `FillMissing` is therefore unsupported without an explicit
 missingness reconstruction model.
 
 ### Inference

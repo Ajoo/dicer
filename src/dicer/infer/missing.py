@@ -42,22 +42,21 @@ def infer_impute(nullable, values, strategy='mode'):
             raise TypeError(
                 'Mean imputation requires a floating-point value domain.'
             )
-        fill_value = np.mean(np.asarray(observed, dtype=np.float64))
+        fill_value = np.mean(observed)
     elif strategy == 'median':
         if not isinstance(value_domain, domain.OrderedColumn):
             raise TypeError(
                 'Median imputation requires an ordered value domain.'
             )
-        fill_value = np.median(np.asarray(observed))
+        fill_value = np.median(observed)
     else:
-        if getattr(value_domain, 'finite', False):
+        if value_domain.finite:
             indexes = np.asarray(value_domain.index(observed), dtype=np.intp)
             counts = np.bincount(
                 indexes,
                 minlength=value_domain.cardinality,
             )
-            selected = value_domain.at(np.asarray([np.argmax(counts)]))
-            fill_value = selected[0]
+            fill_value = value_domain.at(np.argmax(counts))
         else:
             codes, uniques = pd.factorize(
                 observed,
