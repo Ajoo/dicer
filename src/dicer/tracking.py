@@ -106,10 +106,10 @@ class ColumnTransformations(Descriptor):
         assert self.domain == other_domain
         return None
 
-    def impute(self, fill_value):
-        from dicer.transform.missing import Impute
+    def fill_missing(self, fill_value):
+        from dicer.transform.missing import FillMissing
 
-        return self._finalize_transform(Impute(self.domain, fill_value))
+        return self._finalize_transform(FillMissing(self.domain, fill_value))
 
     def missing_indicator(self):
         from dicer.transform.missing import MissingIndicator

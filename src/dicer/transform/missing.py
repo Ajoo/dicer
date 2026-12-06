@@ -114,7 +114,9 @@ def lift_transformation(transformation, input_domain):
 
 
 @dataclass
-class Impute(Transformation):
+class FillMissing(Transformation):
+    """Replace missing values with one supplied observed value."""
+
     fill_value: object
     is_deterministic: ClassVar[bool] = True
     is_lossy: ClassVar[bool] = True
@@ -122,12 +124,12 @@ class Impute(Transformation):
     def __post_init__(self):
         missing = active_missing_adapter(self.input_domain)
         if missing is None:
-            raise TypeError('Impute requires a nullable input domain.')
+            raise TypeError('FillMissing requires a nullable input domain.')
         if (
             domain._is_missing_scalar(self.fill_value)
             or missing.mask([self.fill_value])[0]
         ):
-            raise ValueError('The imputation value must not be missing.')
+            raise ValueError('The fill value must not be missing.')
         missing.value_domain.validate([self.fill_value])
 
     def apply(self, values, random_state=None):
@@ -141,12 +143,12 @@ class Impute(Transformation):
     def restrict_output_domain(self, output_domain):
         missing = active_missing_adapter(self.input_domain)
         input_domain = missing.rewrap(output_domain)
-        return Impute(input_domain, self.fill_value)
+        return FillMissing(input_domain, self.fill_value)
 
     def restrict_input_domain(self, input_domain):
         if active_missing_adapter(input_domain) is None:
-            raise TypeError('Restricted imputation input must remain nullable.')
-        return Impute(input_domain, self.fill_value)
+            raise TypeError('Restricted FillMissing input must remain nullable.')
+        return FillMissing(input_domain, self.fill_value)
 
 
 @dataclass

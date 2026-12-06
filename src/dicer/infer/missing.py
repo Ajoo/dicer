@@ -61,7 +61,7 @@ def infer_impute(nullable, values, strategy='mode'):
             counts = np.bincount(codes)
             fill_value = uniques[np.argmax(counts)]
 
-    return nullable.transform.impute(fill_value)
+    return nullable.transform.fill_missing(fill_value)
 
 
 @register_infer(domain.NullableColumn)

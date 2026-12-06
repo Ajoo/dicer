@@ -8,7 +8,7 @@ from dicer.missing import active_missing_adapter, missing_adapter
 from dicer.tracking import ColumnTracker
 from dicer.transform.missing import (
     AsMissingValue,
-    Impute,
+    FillMissing,
     MissingAwareTransformation,
     MissingIndicator,
 )
@@ -407,23 +407,27 @@ def test_categorical_value_can_be_transformed_to_native_missing():
     assert fit.data[3] == 'closed'
 
 
-def test_constant_imputation_removes_explicit_nullability():
+def test_fill_missing_removes_explicit_nullability():
     values = pd.Series([1, -1, 3], dtype=np.int64)
     fit = (
         ColumnTracker.from_series(values)
         .assume.missing(-1)
-        .transform.impute(0)
+        .transform.fill_missing(0)
         .finish()
     )
 
     assert np.array_equal(fit.data, [1, 0, 3])
-    assert isinstance(fit.transformation, Impute)
+    assert isinstance(fit.transformation, FillMissing)
     assert not fit.transformation.output_domain.is_nullable
 
 
-def test_native_imputation_preserves_pandas_dtype_and_removes_nullability():
+def test_native_fill_missing_preserves_pandas_dtype_and_removes_nullability():
     train = pd.DataFrame({'count': pd.Series([1, pd.NA, 3], dtype='Int64')})
-    fit = FrameTracker.from_dataframe(train).transform['count'].impute(0).finish()
+    fit = (
+        FrameTracker.from_dataframe(train)
+        .transform['count'].fill_missing(0)
+        .finish()
+    )
 
     assert fit.data['count'].tolist() == [1, 0, 3]
     assert fit.data['count'].dtype == pd.Int64Dtype()
@@ -475,7 +479,7 @@ def test_mean_imputation_rejects_integer_value_domain():
         tracker.infer.impute('mean')
 
 
-def test_imputation_value_must_belong_to_observed_value_domain():
+def test_fill_value_must_belong_to_observed_value_domain():
     tracker = (
         ColumnTracker.from_series(pd.Series([1, -1, 3], dtype=np.int64))
         .assume.missing(-1)
@@ -483,7 +487,7 @@ def test_imputation_value_must_belong_to_observed_value_domain():
     )
 
     with pytest.raises(ValueError, match='within'):
-        tracker.transform.impute(-2)
+        tracker.transform.fill_missing(-2)
 
 
 def test_frame_replay_uses_fitted_native_imputation_value():
@@ -498,12 +502,12 @@ def test_frame_replay_uses_fitted_native_imputation_value():
     assert fit.transformation['value'].fill_value == 3.0
 
 
-def test_assumption_after_imputation_restricts_nullable_input_domain():
+def test_assumption_after_fill_missing_restricts_nullable_input_domain():
     source = pd.DataFrame({'count': [2, -1, 4]})
     fit = (
         FrameTracker.from_dataframe(source)
         .assume['count'].missing(-1)
-        .transform['count'].impute(0)
+        .transform['count'].fill_missing(0)
         .assume['count'].nonnegative()
         .finish()
     )
@@ -514,13 +518,13 @@ def test_assumption_after_imputation_restricts_nullable_input_domain():
     fit.transformation.validate(source)
 
 
-def test_missing_indicator_can_be_derived_before_imputation():
+def test_missing_indicator_can_be_derived_before_fill_missing():
     source = pd.DataFrame({'count': [2, -1, 4]})
     fit = (
         FrameTracker.from_dataframe(source)
         .assume['count'].missing(-1)
         .transform('count', into='count_missing').missing_indicator()
-        .transform['count'].impute(0)
+        .transform['count'].fill_missing(0)
         .finish()
     )
 
@@ -528,7 +532,7 @@ def test_missing_indicator_can_be_derived_before_imputation():
         'count': [2, 0, 4],
         'count_missing': [0, 1, 0],
     }
-    assert isinstance(fit.transformation['count'], Impute)
+    assert isinstance(fit.transformation['count'], FillMissing)
     assert isinstance(fit.transformation['count_missing'], MissingIndicator)
 
 
@@ -539,7 +543,7 @@ def test_nullable_filter_uses_domain_flag_not_observed_null_count():
     })
     fit = (
         FrameTracker.from_dataframe(source)
-        .transform(nullable=True).impute(0.0)
+        .transform(nullable=True).fill_missing(0.0)
         .finish()
     )
 
@@ -548,8 +552,8 @@ def test_nullable_filter_uses_domain_flag_not_observed_null_count():
     assert fit.data['with_nan'].tolist() == [1.0, 0.0]
 
 
-def test_imputation_distribution_pullback_is_unsupported():
-    transformation = Impute(
+def test_fill_missing_distribution_pullback_is_unsupported():
+    transformation = FillMissing(
         NullableColumn(d.IntegerColumn(), -1),
         0,
     )

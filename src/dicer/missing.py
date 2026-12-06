@@ -53,7 +53,7 @@ def _make_native_nullable(value_domain):
 
     raise NotImplementedError(
         f'{type(value_domain).__name__} cannot represent preserved missing '
-        'values. Impute before this transformation.'
+        'values. Fill missing values before this transformation.'
     )
 
 
