@@ -75,29 +75,13 @@ class MissingAwareTransformation(Transformation):
         return MissingAwareTransformation(input_domain, inner)
 
     def pushforward_distribution(self, distribution):
-        pushed = self.transformation.pushforward_distribution(distribution)
-        if active_missing_adapter(self.output_domain).native:
-            try:
-                pushed.domain = self.output_domain
-            except AttributeError:
-                # Some distribution adapters derive their domain from an
-                # underlying frozen distribution. Missingness is not modeled
-                # as probability mass by this lift, so their observed-value
-                # domain remains valid.
-                pass
-        return pushed
+        return self.transformation.pushforward_distribution(distribution)
 
     def pullback_distribution(self, distribution, **options):
-        pulled = self.transformation.pullback_distribution(
+        return self.transformation.pullback_distribution(
             distribution,
             **options,
         )
-        if active_missing_adapter(self.input_domain).native:
-            try:
-                pulled.domain = self.input_domain
-            except AttributeError:
-                pass
-        return pulled
 
     def resolve(self, **options):
         resolved = self.transformation.resolve(**options)

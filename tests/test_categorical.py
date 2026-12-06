@@ -571,7 +571,14 @@ def test_ordered_categorical_encode_produces_ordered_distribution():
     input_domain = d.PandasCategoricalColumn(
         pd.CategoricalDtype(['low', 'high'], ordered=True)
     )
-    source = FiniteSupportDistribution(input_domain, np.array([0.4, 0.6]))
+    observed_domain = d.PandasCategoricalColumn(
+        input_domain.dtype,
+        nullable=False,
+    )
+    source = FiniteSupportDistribution(
+        observed_domain,
+        np.array([0.4, 0.6]),
+    )
     encoded_domain, transformation = input_domain.transform.encode().unpack()
 
     encoded = transformation.pushforward_distribution(source)
@@ -581,8 +588,13 @@ def test_ordered_categorical_encode_produces_ordered_distribution():
     assert (encoded_domain.lb, encoded_domain.ub) == (0, 1)
     assert encoded_domain.dtype == pd.Int64Dtype()
     assert encoded_domain.is_nullable
-    assert encoded.domain == encoded_domain
+    assert encoded.domain == d.IntegerColumn(0, 1)
+    assert not encoded.domain.is_nullable
     np.testing.assert_allclose(encoded.probabilities, [0.4, 0.6])
+
+    reconstructed = transformation.pullback_distribution(encoded)
+    assert reconstructed.domain == observed_domain
+    assert not reconstructed.domain.is_nullable
 
 
 def test_ordered_categorical_distribution_has_ordinal_support():
