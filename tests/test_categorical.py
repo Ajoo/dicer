@@ -575,10 +575,9 @@ def test_ordered_categorical_encode_produces_ordered_distribution():
         input_domain.dtype,
         nullable=False,
     )
-    source = FiniteSupportDistribution(
-        observed_domain,
-        np.array([0.4, 0.6]),
-    )
+    source = FiniteSupportDistribution(input_domain, np.array([0.4, 0.6]))
+    assert source.domain == observed_domain
+    assert not source.domain.is_nullable
     encoded_domain, transformation = input_domain.transform.encode().unpack()
 
     encoded = transformation.pushforward_distribution(source)

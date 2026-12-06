@@ -10,6 +10,7 @@ from scipy.special import logit, expit
 from scipy.stats import norm
 
 from dicer import domain
+from dicer.missing import observed_domain
 from dicer.tracking import register_transform, ColumnTransformations, T
 from dicer.stats import (
     ContinuousDistribution,
@@ -54,7 +55,7 @@ class PushedForwardDistribution(OrderedDistribution):
 
     @property
     def domain(self):
-        return self.transformation.output_domain
+        return observed_domain(self.transformation.output_domain)
 
     @property
     def shape(self):

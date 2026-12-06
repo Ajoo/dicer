@@ -14,6 +14,7 @@ from scipy.stats._distn_infrastructure import (
 )
 
 from dicer import domain as d
+from dicer.missing import observed_domain
 
 
 ScipyFrozen: TypeAlias = rv_frozen
@@ -48,6 +49,9 @@ def as_distribution(dist):
 @dataclass
 class Distribution:
     domain: d.Column
+
+    def __post_init__(self):
+        self.domain = observed_domain(self.domain)
 
     # at minimum must implement ppf and pdf / pmf
     def pdf(self, x):
@@ -172,6 +176,7 @@ class UnorderedDistribution(NoDensityMixin, Distribution):
     domain: d.FiniteColumn
 
     def __post_init__(self):
+        super().__post_init__()
         assert not self.domain.ordered
 
     def support(self):
@@ -368,7 +373,7 @@ class ScipyWrapped(rv_frozen):
             lb, ub = dist.support()
             domain = self._DefaultDomain(np.min(lb), np.max(ub))
 
-        self.domain = domain
+        self.domain = observed_domain(domain)
         self.dist = dist.dist
         self.args = dist.args
         self.kwds = dist.kwds
@@ -464,6 +469,7 @@ class FiniteSupportDistribution(NoDensityMixin):
         return super().__new__(FiniteUnorderedSupportDistribution)
 
     def __post_init__(self):
+        super().__post_init__()
         self.probabilities = np.asarray(self.probabilities, dtype=float)
         if not self.domain.finite:
             raise ValueError('domain must be finite.')
@@ -559,7 +565,9 @@ class Delta(NoDensityMixin, Distribution):
         return super().__new__(cls)
 
     def __post_init__(self):
+        super().__post_init__()
         self.value = np.asarray(self.value)
+        self.domain.validate(self.value)
 
     def pmf(self, x):
         return x == self.value

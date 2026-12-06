@@ -178,6 +178,12 @@ def active_missing_adapter(value_domain):
     return adapter
 
 
+def observed_domain(value_domain):
+    """Return the domain conditional on the value being observed."""
+    adapter = active_missing_adapter(value_domain)
+    return value_domain if adapter is None else adapter.value_domain
+
+
 def observed_values(value_domain, values):
     values = np.asarray(values)
     adapter = missing_adapter(value_domain)

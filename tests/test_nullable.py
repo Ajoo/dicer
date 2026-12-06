@@ -170,6 +170,22 @@ def test_native_nullable_float_transform_preserves_nan():
     assert fit.data[2] == 7.0
 
 
+def test_nullable_transform_conditionals_are_for_observed_values():
+    transformation = (
+        ColumnTracker.from_series(pd.Series([1.0, np.nan, 3.0]))
+        .transform.affine(2.0, 1.0)
+        .finish()
+        .transformation
+    )
+
+    conditional = transformation.conditional(1.0)
+    assert not conditional.domain.is_nullable
+    assert conditional.value == 3.0
+
+    with pytest.raises(ValueError, match='observed input value'):
+        transformation.conditional(np.nan)
+
+
 def test_null_preserving_transform_accepts_an_all_missing_batch():
     values = pd.Series([np.nan, np.nan], dtype=np.float64)
     fit = ColumnTracker.from_series(values).transform.affine(2.0, 1.0).finish()
@@ -260,7 +276,7 @@ def test_assume_missing_value_remains_an_alias():
     values = pd.Series([1, -1, 2], dtype=np.int64)
     column = (
         ColumnTracker.from_series(values)
-        .assume.missing_value(-1)
+        .assume.missing(-1)
         .unpack('domain')
     )
 

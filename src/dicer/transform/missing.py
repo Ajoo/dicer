@@ -74,6 +74,14 @@ class MissingAwareTransformation(Transformation):
         )
         return MissingAwareTransformation(input_domain, inner)
 
+    def conditional(self, x):
+        missing = active_missing_adapter(self.input_domain)
+        if np.any(missing.mask(x)):
+            raise ValueError(
+                'A conditional distribution requires an observed input value.'
+            )
+        return self.transformation.conditional(x)
+
     def pushforward_distribution(self, distribution):
         return self.transformation.pushforward_distribution(distribution)
 

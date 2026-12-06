@@ -14,6 +14,7 @@ from dicer.missing import (
     active_missing_adapter,
     assume_missing,
     infer_missing,
+    _UNSET as _MISSING_VALUE_UNSET
 )
 
 if TYPE_CHECKING:
@@ -24,9 +25,6 @@ if TYPE_CHECKING:
 class FitResult(NamedTuple):
     data: Any | None
     transformation: Transformation | FrameTransformation
-
-
-_MISSING_VALUE_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -70,16 +68,8 @@ class Descriptor:
 class ColumnAssumptions(Descriptor):
     def missing(self, value=_MISSING_VALUE_UNSET):
         """Allow native missing values or declare an explicit sentinel."""
-        if value is _MISSING_VALUE_UNSET:
-            nullable = assume_missing(self.domain)
-        else:
-            nullable = assume_missing(self.domain, value)
+        nullable = assume_missing(self.domain, value)
         return self._finalize_assume(nullable)
-
-    def missing_value(self, value=_MISSING_VALUE_UNSET):
-        """Backward-compatible alias for :meth:`missing`."""
-        return self.missing(value)
-
 
 class ColumnInferences(Descriptor):
     def _get_raw_data(self, data=None):
