@@ -13,8 +13,8 @@ MIN_PARAMETRIC_TAIL_SAMPLES = 3
 @register_infer(domain.FloatingPointColumn)
 class FloatingPointInferences(ColumnInferences):
 
-    def _get_data(self, data=None):
-        vals = np.asarray(super()._get_data(data))
+    def _validate_data(self, data):
+        vals = np.asarray(data)
         if vals.ndim != 1:
             raise ValueError('Floating-point inference data must be one-dimensional.')
         if vals.size == 0:

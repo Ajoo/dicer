@@ -114,7 +114,7 @@ class Column:
 
 
 class NullableColumn(Column):
-    """A scalar value domain plus one explicitly declared missing element."""
+    """A scalar value domain with an explicitly declared missing marker."""
 
     is_nullable: ClassVar[bool] = True
 
@@ -180,7 +180,7 @@ class NullableColumn(Column):
     def cardinality(self):
         if not getattr(self.value_domain, 'finite', False):
             return -1
-        return self.value_domain.cardinality + 1
+        return self.value_domain.cardinality
 
     @property
     def finite(self):
@@ -213,24 +213,21 @@ class NullableColumn(Column):
     def values(self):
         if not self.finite:
             raise AttributeError('An infinite nullable domain has no enumeration.')
-        values = np.empty(self.cardinality, dtype=object)
-        values[:-1] = np.asarray(self.value_domain.values, dtype=object)
-        values[-1] = self.missing_value
-        return values
+        return self.value_domain.values
 
     def index(self, values, last=False):
         if not self.finite:
             raise ValueError('Cannot index a nullable domain with infinite support.')
-        if last:
-            raise ValueError('A nullable domain has no predecessor index.')
-
         scalar = np.isscalar(values) or values is pd.NA
         values = np.asarray([values] if scalar else values)
         missing = self.missing_mask(values)
-        indexes = np.full(values.size, self.value_domain.cardinality, dtype=np.intp)
+        indexes = np.full(values.size, -1, dtype=np.intp)
         observed = np.flatnonzero(~missing)
         if observed.size:
-            indexes[observed] = self.value_domain.index(values[observed])
+            indexes[observed] = self.value_domain.index(
+                values[observed],
+                last=last,
+            )
         return int(indexes[0]) if scalar else indexes
 
     def at(self, indexes):
@@ -243,11 +240,7 @@ class NullableColumn(Column):
         if np.any((indexes < 0) | (indexes >= self.cardinality)):
             raise ValueError('Indexes must lie in [0, cardinality).')
 
-        values = np.empty(indexes.shape, dtype=object)
-        missing = indexes == self.value_domain.cardinality
-        values[missing] = self.missing_value
-        if np.any(~missing):
-            values[~missing] = self.value_domain.at(indexes[~missing])
+        values = self.value_domain.at(indexes)
         return values.item() if scalar else values
 
     def __eq__(self, other):

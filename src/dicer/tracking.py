@@ -14,6 +14,7 @@ from dicer.missing import (
     active_missing_adapter,
     assume_missing,
     infer_missing,
+    observed_domain,
     _UNSET as _MISSING_VALUE_UNSET
 )
 
@@ -33,6 +34,37 @@ class ObservedColumn:
 
     domain: Column
     values: Any
+
+
+def _complete_cases(primary_domain, primary, observations):
+    """Align primary and auxiliary observations on jointly observed rows."""
+    primary = np.asarray(primary)
+    keep = np.ones(len(primary), dtype=bool)
+
+    missing = active_missing_adapter(primary_domain)
+    if missing is not None:
+        keep &= ~missing.mask(primary)
+
+    aligned = {}
+    for name, observation in observations.items():
+        values = np.asarray(observation.values)
+        if len(values) != len(primary):
+            raise ValueError(
+                f'{name} observations must align with inference data.'
+            )
+        missing = active_missing_adapter(observation.domain)
+        if missing is not None:
+            keep &= ~missing.mask(values)
+        aligned[name] = (observation, values)
+
+    filtered = {
+        name: ObservedColumn(
+            observed_domain(observation.domain),
+            values[keep],
+        )
+        for name, (observation, values) in aligned.items()
+    }
+    return primary[keep], filtered
     
 # -----------------------------------------------------------------
 #                           DESCRIPTORS
@@ -80,6 +112,9 @@ class ColumnInferences(Descriptor):
         raise ValueError(
             "No data provided. Pass `data=` or use a tracker with tracked data."
         )
+
+    def _validate_data(self, data):
+        return np.asarray(data)
 
     def _get_data(self, data=None):
         data = np.asarray(self._get_raw_data(data))
@@ -173,34 +208,13 @@ def I(infer_method):
             for name, value in kwargs.items()
             if isinstance(value, ObservedColumn)
         }
-        if observations:
-            primary = np.asarray(self._get_raw_data(data))
-            keep = np.ones(len(primary), dtype=bool)
-            missing = active_missing_adapter(self.domain)
-            if missing is not None:
-                keep &= ~missing.mask(primary)
-            aligned = {}
-            for name, observation in observations.items():
-                values = np.asarray(observation.values)
-                if len(values) != len(primary):
-                    raise ValueError(
-                        f'{name} observations must align with inference data.'
-                    )
-                observation_missing = active_missing_adapter(
-                    observation.domain,
-                )
-                if observation_missing is not None:
-                    keep &= ~observation_missing.mask(values)
-                aligned[name] = values
-            data = primary[keep]
-            for name, values in aligned.items():
-                observation = observations[name]
-                kwargs[name] = ObservedColumn(
-                    observation.domain,
-                    values[keep],
-                )
-        else:
-            data = self._get_data(data)
+        data, observations = _complete_cases(
+            self.domain,
+            self._get_raw_data(data),
+            observations,
+        )
+        data = self._validate_data(data)
+        kwargs.update(observations)
         return infer_method(self._domain_or_tracker, data, *args, **kwargs)
 
     return inference

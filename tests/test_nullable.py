@@ -186,6 +186,20 @@ def test_nullable_transform_conditionals_are_for_observed_values():
         transformation.conditional(np.nan)
 
 
+def test_frequency_encode_ignores_and_preserves_primary_missing_values():
+    values = np.array([0, -1, 0, 1])
+    fit = (
+        ColumnTracker(d.UnorderedIntegerColumn(2), data=values)
+        .assume.missing(-1)
+        .infer.frequency_encode()
+        .finish()
+    )
+
+    np.testing.assert_allclose(fit.data[[0, 2, 3]], [2 / 3, 2 / 3, 1 / 3])
+    assert pd.isna(fit.data[1])
+    assert fit.transformation.input_domain.cardinality == 2
+
+
 def test_null_preserving_transform_accepts_an_all_missing_batch():
     values = pd.Series([np.nan, np.nan], dtype=np.float64)
     fit = ColumnTracker.from_series(values).transform.affine(2.0, 1.0).finish()
@@ -349,13 +363,13 @@ def test_explicit_nullable_domain_delegates_value_metadata():
     assert column.decimals == value_domain.decimals
 
 
-def test_finite_explicit_nullable_domain_enumerates_missing_last():
+def test_finite_explicit_nullable_domain_excludes_missing_from_support():
     column = NullableColumn(d.FiniteUnorderedColumn(['a', 'b']), 'N/A')
 
-    assert column.cardinality == 3
-    assert column.index(['b', 'N/A', 'unknown']).tolist() == [1, 2, -1]
-    assert column.at([0, 2]).tolist() == ['a', 'N/A']
-    assert column.values.tolist() == ['a', 'b', 'N/A']
+    assert column.cardinality == 2
+    assert column.index(['b', 'N/A', 'unknown']).tolist() == [1, -1, -1]
+    assert column.at([0, 1]).tolist() == ['a', 'b']
+    assert column.values.tolist() == ['a', 'b']
 
 
 @pytest.mark.parametrize(

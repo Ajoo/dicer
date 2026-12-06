@@ -5,7 +5,13 @@ import pandas as pd
 
 from dicer import domain
 from dicer.missing import active_missing_adapter
-from dicer.tracking import ColumnInferences, ObservedColumn, register_infer
+from dicer.tracking import (
+    ColumnInferences,
+    ColumnTracker,
+    ObservedColumn,
+    _complete_cases,
+    register_infer,
+)
 from dicer.transform.missing import lift_transformation
 
 
@@ -71,42 +77,38 @@ class NullableColumnInferences(ColumnInferences):
     def __getattr__(self, name):
         if name.startswith('_'):
             raise AttributeError(name)
-        inferences = self.domain.value_domain._Inferences(
-            self.domain.value_domain,
-        )
-        method = getattr(inferences, name, None)
-        if method is None:
+        inference_type = self.domain.value_domain._Inferences
+        infer_method = getattr(inference_type, name, None)
+        if infer_method is None:
             raise AttributeError(
                 f'{self.domain.value_domain} has no {name} infer method.'
             )
 
         def lifted(*args, data=None, **kwargs):
             missing = active_missing_adapter(self.domain)
-            values = np.asarray(self._get_raw_data(data))
-            keep = ~missing.mask(values)
-            aligned = {}
-            for argument, observation in kwargs.items():
-                if not isinstance(observation, ObservedColumn):
-                    continue
-                observation_values = np.asarray(observation.values)
-                if len(observation_values) != len(values):
-                    raise ValueError(
-                        f'{argument} observations must align with inference data.'
-                    )
-                observation_missing = active_missing_adapter(
-                    observation.domain,
-                )
-                if observation_missing is not None:
-                    keep &= ~observation_missing.mask(observation_values)
-                aligned[argument] = (observation, observation_values)
-
-            observed = values[keep]
-            for argument, (observation, observation_values) in aligned.items():
-                kwargs[argument] = ObservedColumn(
-                    observation.domain,
-                    observation_values[keep],
-                )
-            result = method(*args, data=observed, **kwargs)
+            observations = {
+                argument: value
+                for argument, value in kwargs.items()
+                if isinstance(value, ObservedColumn)
+            }
+            observed, observations = _complete_cases(
+                self.domain,
+                self._get_raw_data(data),
+                observations,
+            )
+            fit_tracker = ColumnTracker(
+                self.domain.value_domain,
+                data=observed,
+            )
+            inferences = inference_type(fit_tracker)
+            observed = inferences._validate_data(observed)
+            kwargs.update(observations)
+            result = infer_method.__wrapped__(
+                fit_tracker,
+                observed,
+                *args,
+                **kwargs,
+            )
 
             if isinstance(result, domain.Column):
                 return self._finalize_assume(

@@ -284,6 +284,36 @@ def test_conditional_rates_accepts_multiple_named_using_columns():
     )
 
 
+def test_conditional_rates_uses_observed_auxiliary_domain():
+    group_dtype = pd.CategoricalDtype(['a', 'b'])
+    train = pd.DataFrame({
+        'group': pd.Categorical(['a', 'a', 'b', 'b'], dtype=group_dtype),
+        'outcome': ['u', 'N/A', 'v', 'u'],
+    })
+
+    fit = (
+        FrameTracker.from_dataframe(train)
+        .infer['group'].missing()
+        .assume['outcome'].missing('N/A')
+        .assume['outcome'].has_support(['u', 'v'])
+        .infer(
+            'group',
+            into='rates',
+            using={'outcome': 'outcome'},
+        ).conditional_rates(smoothing=0.0)
+        .finish()
+    )
+
+    assert fit.transformation.output_domain['rates'] == d.SimplexColumn(
+        2,
+        labels=('u', 'v'),
+    )
+    np.testing.assert_allclose(
+        fit.data[['rates.0', 'rates.1']],
+        [[1.0, 0.0], [1.0, 0.0], [0.5, 0.5], [0.5, 0.5]],
+    )
+
+
 def test_into_rejects_multiple_selected_sources():
     tracker = FrameTracker.from_dataframe(pd.DataFrame({
         'x': [1.0],
