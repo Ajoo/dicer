@@ -646,7 +646,6 @@ class FrameTracker(Tracker):
         self._ensure_active()
         transformation = FrameTransformation(
             input_domain=self._tracked_input_domain,
-            output_domain=self._tracked_domain,
             transformations=tuple(self._tracked_transformations),
         )
         result = FitResult(self._tracked_data, transformation)

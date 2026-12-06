@@ -17,7 +17,6 @@ class MissingAwareTransformation(Transformation):
     """Lift a scalar transformation over a column's missing element."""
 
     transformation: Transformation
-    target_domain: domain.Column
 
     @property
     def is_deterministic(self):
@@ -56,7 +55,8 @@ class MissingAwareTransformation(Transformation):
 
     @property
     def output_domain(self):
-        return self.target_domain
+        missing = active_missing_adapter(self.input_domain)
+        return missing.output_domain(self.transformation.output_domain)
 
     def restrict_output_domain(self, output_domain):
         output_missing = active_missing_adapter(output_domain)
@@ -65,15 +65,14 @@ class MissingAwareTransformation(Transformation):
             output_missing.value_domain,
         )
         input_domain = input_missing.rewrap(inner.input_domain)
-        return MissingAwareTransformation(input_domain, inner, output_domain)
+        return MissingAwareTransformation(input_domain, inner)
 
     def restrict_input_domain(self, input_domain):
         input_missing = active_missing_adapter(input_domain)
         inner = self.transformation.restrict_input_domain(
             input_missing.value_domain,
         )
-        output_domain = input_missing.output_domain(inner.output_domain)
-        return MissingAwareTransformation(input_domain, inner, output_domain)
+        return MissingAwareTransformation(input_domain, inner)
 
     def pushforward_distribution(self, distribution):
         pushed = self.transformation.pushforward_distribution(distribution)
@@ -104,12 +103,7 @@ class MissingAwareTransformation(Transformation):
         resolved = self.transformation.resolve(**options)
         if resolved is self.transformation:
             return self
-        missing = active_missing_adapter(self.input_domain)
-        return MissingAwareTransformation(
-            self.input_domain,
-            resolved,
-            missing.output_domain(resolved.output_domain),
-        )
+        return MissingAwareTransformation(self.input_domain, resolved)
 
     def __getattr__(self, name):
         return getattr(self.transformation, name)
@@ -117,18 +111,11 @@ class MissingAwareTransformation(Transformation):
 
 def lift_transformation(transformation, input_domain):
     """Lift a fitted scalar transformation over missing input values."""
-    missing = active_missing_adapter(input_domain)
-    output_domain = missing.output_domain(transformation.output_domain)
-    lifted = MissingAwareTransformation(
-        input_domain,
-        transformation,
-        output_domain,
-    )
+    lifted = MissingAwareTransformation(input_domain, transformation)
     if transformation.inverse is not None:
         inverse = MissingAwareTransformation(
-            output_domain,
+            lifted.output_domain,
             transformation.inverse,
-            input_domain,
         )
         lifted.with_inverse(inverse)
     return lifted
@@ -211,16 +198,15 @@ class AsMissingValue(Transformation):
             raise ValueError(
                 f'{self.value!r} is not a category in the input domain.'
             )
-        self._output_domain = missing_adapter(
-            self.input_domain.without_value(self.value),
-        ).set_enabled(True)
 
     def apply(self, values, random_state=None):
         return pd.Categorical(values, dtype=self.output_domain.dtype)
 
     @property
     def output_domain(self):
-        return self._output_domain
+        return missing_adapter(
+            self.input_domain.without_value(self.value),
+        ).set_enabled(True)
 
 
 @register_transform(domain.NullableColumn)

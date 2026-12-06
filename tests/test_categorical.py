@@ -81,10 +81,18 @@ def test_finite_map_uses_values_in_domain_order():
     ).unpack()
 
     assert mapped_domain == output_domain
+    assert transformation.output_domain is output_domain
+    assert not transformation.is_lossy
     np.testing.assert_allclose(
         transformation(['high', 'low']),
         [0.75, 0.25],
     )
+
+    _, lossy = input_domain.transform.map(
+        [0.25, 0.25],
+        d.FiniteOrderedColumn([0.25]),
+    ).unpack()
+    assert lossy.is_lossy
 
 
 def test_to_categorical_is_lossless_and_retains_requested_order_flag():

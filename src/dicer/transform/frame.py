@@ -97,7 +97,6 @@ class FrameTransformation:
     """A fitted, replayable sequence of logical-column operations."""
 
     input_domain: Frame
-    output_domain: Frame
     transformations: tuple[FrameOperation, ...]
 
     def __post_init__(self):
@@ -140,17 +139,24 @@ class FrameTransformation:
                     f'Operation input domain for {operation.source!r} does not '
                     'match the current frame domain.'
                 )
-
             current = current.with_field(
                 operation.source,
                 operation.target,
                 operation.transformation.output_domain,
                 operation.output_components,
             )
-        if current != self.output_domain:
-            raise ValueError(
-                'Frame operations do not produce the declared output domain.'
+
+    @property
+    def output_domain(self):
+        current = self.input_domain
+        for operation in self.transformations:
+            current = current.with_field(
+                operation.source,
+                operation.target,
+                operation.transformation.output_domain,
+                operation.output_components,
             )
+        return current
 
     def __getitem__(self, name: Hashable) -> Transformation:
         """Return the fitted lineage from an original source to one output."""

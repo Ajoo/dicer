@@ -26,21 +26,17 @@ def _finite_probabilities(distribution, input_domain):
 class FiniteRecode(Transformation):
     """A bijection between finite domains sharing one stable enumeration."""
 
-    target_domain: domain.Column
+    output_domain: domain.Column
     is_deterministic: ClassVar[bool] = True
     is_lossy: ClassVar[bool] = False
 
     def __post_init__(self):
-        if self.input_domain.cardinality != self.target_domain.cardinality:
+        if self.input_domain.cardinality != self.output_domain.cardinality:
             raise ValueError('Finite recoding requires equal cardinalities.')
 
     def apply(self, x, random_state=None):
         indexes = self.input_domain.index(x)
-        return self.target_domain.at(indexes)
-
-    @property
-    def output_domain(self):
-        return self.target_domain
+        return self.output_domain.at(indexes)
 
     def _require_distribution_support(self):
         if any(
@@ -133,29 +129,31 @@ class FiniteMap(Transformation):
     """Map each value in a finite domain to one output value."""
 
     values: np.ndarray
-    target_domain: domain.Column
+    output_domain: domain.Column
     is_deterministic: ClassVar[bool] = True
-    is_lossy: ClassVar[bool] = True
 
     def __post_init__(self):
         values = np.asarray(self.values)
         expected = (
             self.input_domain.cardinality,
-            *self.target_domain.event_shape,
+            *self.output_domain.event_shape,
         )
         if values.shape != expected:
             raise ValueError(
                 f'mapped values must have shape {expected!r}, got '
                 f'{values.shape!r}.'
             )
-        self.target_domain.validate(values)
+        self.output_domain.validate(values)
         values = values.copy()
         values.setflags(write=False)
         self.values = values
 
     @property
-    def output_domain(self):
-        return self.target_domain
+    def is_lossy(self):
+        return (
+            np.unique(self.values, axis=0).shape[0]
+            < self.input_domain.cardinality
+        )
 
     def apply(self, x, random_state=None):
         indexes = np.asarray(self.input_domain.index(x))

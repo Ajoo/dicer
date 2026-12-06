@@ -1503,23 +1503,19 @@ class Round(AtomizingTransformation):
 
 @dataclass
 class DequantizeRound(Round):
-    original_domain: domain.Column = None
-
-    @property
-    def output_domain(self):
-        # Rounding half-cell endpoints can expand the original lattice bounds.
-        return self.original_domain
+    # This cannot be derived by rounding the expanded dequantized bounds.
+    output_domain: domain.Column = None
 
     def apply(self, x, random_state=None):
         y = super().apply(x, random_state)
-        if isinstance(self.original_domain, domain.IntegerColumn):
+        if isinstance(self.output_domain, domain.IntegerColumn):
             return y.astype(np.int64)
         return y
 
     @property
     def _pushforward_bins(self):
-        h = self.original_domain.precision
-        lb, ub = self.original_domain.lb, self.original_domain.ub
+        h = self.output_domain.precision
+        lb, ub = self.output_domain.lb, self.output_domain.ub
         count = int(np.rint((ub - lb) / h))
         midpoints = lb + (np.arange(count) + 0.5) * h
         return np.r_[self.input_domain.lb, midpoints, self.input_domain.ub]
