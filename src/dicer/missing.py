@@ -103,6 +103,27 @@ def with_missing(value_domain, missing_value=_UNSET):
             index = -1
         if index >= 0:
             value_domain = value_domain.without_value(marker)
+    elif isinstance(value_domain, domain.IntegerColumn) and value_domain.finite:
+        index = value_domain.index(marker)
+        if index >= 0:
+            if value_domain.cardinality == 1:
+                raise ValueError(
+                    'The missing value cannot remove the only value in the '
+                    'domain.'
+                )
+            if marker == value_domain.lb:
+                value_domain = value_domain.with_new_bounds(
+                    lower_bound=value_domain.lb + 1,
+                )
+            elif marker == value_domain.ub:
+                value_domain = value_domain.with_new_bounds(
+                    upper_bound=value_domain.ub - 1,
+                )
+            else:
+                raise ValueError(
+                    'An interior missing value would make the integer domain '
+                    'non-contiguous.'
+                )
     elif value_domain.finite:
         try:
             index = value_domain.index(marker)

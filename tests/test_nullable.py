@@ -398,12 +398,28 @@ def test_finite_explicit_nullable_domain_excludes_missing_from_support():
     assert column.values.tolist() == ['a', 'b']
 
 
-def test_finite_integer_missing_marker_must_be_outside_observed_support():
-    column = with_missing(d.IntegerColumn(0, 2), -1)
+def test_finite_integer_boundary_missing_value_restricts_observed_support():
+    column = with_missing(d.IntegerColumn(-1, 2), -1)
 
+    assert column.lb == 0
     assert column.cardinality == 3
-    with pytest.raises(ValueError, match='must not also belong'):
+
+
+def test_finite_integer_interior_missing_value_is_not_representable():
+    with pytest.raises(ValueError, match='non-contiguous'):
         with_missing(d.IntegerColumn(0, 2), 1)
+
+
+def test_missing_can_be_assumed_before_observed_integer_bounds():
+    values = np.asarray([-1, 0, 2])
+    tracker = (
+        ColumnTracker(d.IntegerColumn(-1, 2), data=values)
+        .assume.missing(-1)
+        .assume.nonnegative()
+    )
+
+    assert tracker.lb == 0
+    tracker.unpack('domain').validate(values)
 
 
 @pytest.mark.parametrize(
