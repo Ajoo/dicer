@@ -152,6 +152,36 @@ class ColumnTransformations(Descriptor):
         return self._finalize_transform(MissingIndicator(self.domain))
 
 
+def _descriptor_domain(domain_or_tracker):
+    if isinstance(domain_or_tracker, Tracker):
+        return domain_or_tracker.unpack('domain')
+    return domain_or_tracker
+
+
+def _transformations_for(domain_or_tracker):
+    descriptor_domain = _descriptor_domain(domain_or_tracker)
+    if (
+        isinstance(descriptor_domain, Column)
+        and active_missing_adapter(descriptor_domain) is not None
+    ):
+        from dicer.transform.missing import MissingColumnTransformations
+
+        return MissingColumnTransformations(domain_or_tracker)
+    return descriptor_domain._Transformations(domain_or_tracker)
+
+
+def _inferences_for(domain_or_tracker):
+    descriptor_domain = _descriptor_domain(domain_or_tracker)
+    if (
+        isinstance(descriptor_domain, Column)
+        and active_missing_adapter(descriptor_domain) is not None
+    ):
+        from dicer.infer.missing import MissingColumnInferences
+
+        return MissingColumnInferences(domain_or_tracker)
+    return descriptor_domain._Inferences(domain_or_tracker)
+
+
 # ----------  Decorators for methods of Descriptor Classes ------------
 
 
@@ -168,20 +198,11 @@ def A(assumption):
 def T(transformation_method):
     @wraps(transformation_method)
     def transformation(self: ColumnTransformations, *args, **kwargs):
-        input_domain = self.domain
-        missing = active_missing_adapter(input_domain)
-        construction_domain = (
-            input_domain if missing is None else missing.value_domain
-        )
-
-        t = transformation_method(construction_domain, *args, **kwargs)
+        t = transformation_method(self.domain, *args, **kwargs)
         if isinstance(t, tuple):
             assert len(t) == 2
             t, t_inv = t
-            projection_owner = type(self)(construction_domain)
-            projection = projection_owner._inverse_projection(
-                t_inv.output_domain
-            )
+            projection = self._inverse_projection(t_inv.output_domain)
             if projection is not None:
                 from dicer.transform._base import ConfigurableSeriesTransformation
 
@@ -191,31 +212,49 @@ def T(transformation_method):
                     [t_inv, projection],
                 )
             t = t.with_inverse(t_inv)
-        if missing is not None:
-            from dicer.transform.missing import lift_transformation
-
-            t = lift_transformation(t, input_domain)
         return self._finalize_transform(t)
 
     return transformation
 
 
+def _run_inference(
+    inferences,
+    infer_method,
+    *args,
+    data,
+    primary_domain=None,
+    **kwargs,
+):
+    observations = {
+        name: value
+        for name, value in kwargs.items()
+        if isinstance(value, ObservedColumn)
+    }
+    data, observations = _complete_cases(
+        inferences.domain if primary_domain is None else primary_domain,
+        data,
+        observations,
+    )
+    data = inferences._validate_data(data)
+    kwargs.update(observations)
+    return infer_method(
+        inferences._domain_or_tracker,
+        data,
+        *args,
+        **kwargs,
+    )
+
+
 def I(infer_method):
     @wraps(infer_method)
     def inference(self: ColumnInferences, *args, data=None, **kwargs):
-        observations = {
-            name: value
-            for name, value in kwargs.items()
-            if isinstance(value, ObservedColumn)
-        }
-        data, observations = _complete_cases(
-            self.domain,
-            self._get_raw_data(data),
-            observations,
+        return _run_inference(
+            self,
+            infer_method,
+            *args,
+            data=self._get_raw_data(data),
+            **kwargs,
         )
-        data = self._validate_data(data)
-        kwargs.update(observations)
-        return infer_method(self._domain_or_tracker, data, *args, **kwargs)
 
     return inference
 
@@ -234,7 +273,7 @@ def register_transform(domain_cls):
             )
     def decorator(descriptor_cls):
         def transform(self):
-            return descriptor_cls(Tracker(self))
+            return _transformations_for(Tracker(self))
         domain_cls._Transformations = descriptor_cls
         domain_cls.transform = property(transform)
         return descriptor_cls
@@ -268,7 +307,7 @@ def register_infer(domain_cls):
         )
     def decorator(descriptor_cls):
         def infer(self):
-            return descriptor_cls(Tracker(self))
+            return _inferences_for(Tracker(self))
         domain_cls._Inferences = descriptor_cls
         domain_cls.infer = property(infer)
         return descriptor_cls
@@ -314,11 +353,11 @@ class Tracker:
     
     @property
     def transform(self):
-        return self._tracked_domain._Transformations(self)
+        return _transformations_for(self)
 
     @property
     def infer(self):
-        return self._tracked_domain._Inferences(self)
+        return _inferences_for(self)
     
     def _with_domain(self, domain):
         self = self.copy()
@@ -941,7 +980,7 @@ class FrameInferences(FrameDescriptor):
                     data=data,
                     random_state=deepcopy(self._tracker._tracked_prng),
                 )
-                infer_method = getattr(col_tracker._Inferences(col_tracker), name, None)
+                infer_method = getattr(_inferences_for(col_tracker), name, None)
                 if infer_method is None:
                     raise AttributeError(f'{col} has no {name} infer method.')
                 result = infer_method(*args, **kwargs, **observations)
@@ -994,8 +1033,7 @@ class FrameTransformations(FrameDescriptor):
             operations = []
             current_domain = self.domain
             for col_name, col in matching:
-                # By not calling col.transform we bypass wrapping in a Tracker object
-                transform_method = getattr(col._Transformations(col), name, None)
+                transform_method = getattr(_transformations_for(col), name, None)
                 if transform_method is None:
                     raise AttributeError(f'{col} has no {name} transform method.')
                 transformation = transform_method(*args, **kwargs)

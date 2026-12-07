@@ -8,8 +8,7 @@ from dicer.missing import active_missing_adapter
 from dicer.tracking import (
     ColumnInferences,
     ColumnTracker,
-    ObservedColumn,
-    _complete_cases,
+    _run_inference,
     register_infer,
 )
 from dicer.transform.missing import lift_transformation
@@ -70,42 +69,30 @@ def infer_impute(nullable, values, strategy='mode'):
 
 
 @register_infer(domain.NullableColumn)
-class NullableColumnInferences(ColumnInferences):
-    """Fit ordinary inferences on the declared sentinel's observed values."""
+class MissingColumnInferences(ColumnInferences):
+    """Fit value-domain inferences on jointly observed rows."""
 
     def __getattr__(self, name):
         if name.startswith('_'):
             raise AttributeError(name)
-        inference_type = self.domain.value_domain._Inferences
+        missing = active_missing_adapter(self.domain)
+        value_domain = missing.value_domain
+        inference_type = value_domain._Inferences
         infer_method = getattr(inference_type, name, None)
         if infer_method is None:
             raise AttributeError(
-                f'{self.domain.value_domain} has no {name} infer method.'
+                f'{value_domain} has no {name} infer method.'
             )
 
         def lifted(*args, data=None, **kwargs):
-            missing = active_missing_adapter(self.domain)
-            observations = {
-                argument: value
-                for argument, value in kwargs.items()
-                if isinstance(value, ObservedColumn)
-            }
-            observed, observations = _complete_cases(
-                self.domain,
-                self._get_raw_data(data),
-                observations,
-            )
-            fit_tracker = ColumnTracker(
-                self.domain.value_domain,
-                data=observed,
-            )
+            fit_tracker = ColumnTracker(value_domain)
             inferences = inference_type(fit_tracker)
-            observed = inferences._validate_data(observed)
-            kwargs.update(observations)
-            result = infer_method.__wrapped__(
-                fit_tracker,
-                observed,
+            result = _run_inference(
+                inferences,
+                infer_method.__wrapped__,
                 *args,
+                data=self._get_raw_data(data),
+                primary_domain=self.domain,
                 **kwargs,
             )
 

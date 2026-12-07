@@ -204,19 +204,19 @@ class AsMissingValue(Transformation):
 
 
 @register_transform(domain.NullableColumn)
-class NullableColumnTransformations(ColumnTransformations):
-    """Delegate ordinary transforms to the non-missing value domain."""
+class MissingColumnTransformations(ColumnTransformations):
+    """Lift ordinary value-domain transforms over missing values."""
 
     def __getattr__(self, name):
         if name.startswith('_'):
             raise AttributeError(name)
-        transformations = self.domain.value_domain._Transformations(
-            self.domain.value_domain,
-        )
+        missing = active_missing_adapter(self.domain)
+        value_domain = missing.value_domain
+        transformations = value_domain._Transformations(value_domain)
         method = getattr(transformations, name, None)
         if method is None:
             raise AttributeError(
-                f'{self.domain.value_domain} has no {name} transform method.'
+                f'{value_domain} has no {name} transform method.'
             )
 
         def lifted(*args, **kwargs):
