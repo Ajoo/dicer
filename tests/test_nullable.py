@@ -2,9 +2,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from dicer import Column, FrameTracker, NullableColumn
+from dicer import Column, FrameTracker
 from dicer import domain as d
-from dicer.missing import active_missing_adapter, missing_adapter
+from dicer.missing import propagate_missing, with_missing
 from dicer.tracking import ColumnTracker
 from dicer.transform.missing import (
     AsMissingValue,
@@ -15,31 +15,25 @@ from dicer.transform.missing import (
 
 
 @pytest.mark.parametrize(
-    'dtype, column_type, missing_value',
+    'dtype, column_type',
     [
-        (np.dtype(np.float64), d.FloatingPointColumn, np.nan),
-        (pd.Int64Dtype(), d.IntegerColumn, pd.NA),
-        (pd.Float64Dtype(), d.FloatingPointColumn, pd.NA),
-        (pd.BooleanDtype(), d.GenericColumn, pd.NA),
-        (pd.StringDtype(), d.GenericColumn, pd.NA),
+        (np.dtype(np.float64), d.FloatingPointColumn),
+        (pd.Int64Dtype(), d.IntegerColumn),
+        (pd.Float64Dtype(), d.FloatingPointColumn),
+        (pd.BooleanDtype(), d.GenericColumn),
+        (pd.StringDtype(), d.GenericColumn),
     ],
 )
 def test_native_missing_dtypes_are_nullable_by_default(
     dtype,
     column_type,
-    missing_value,
 ):
     column = Column.from_dtype(dtype)
 
     assert isinstance(column, column_type)
-    assert not isinstance(column, NullableColumn)
     assert column.is_nullable
     assert column.dtype == dtype
-    native_missing = missing_adapter(column).missing_value
-    if missing_value is pd.NA:
-        assert native_missing is pd.NA
-    else:
-        assert np.isnan(native_missing)
+    assert column.missing_value is d._NATIVE_MISSING
 
 
 def test_numpy_integer_and_object_dtypes_are_not_natively_nullable():
@@ -48,10 +42,8 @@ def test_numpy_integer_and_object_dtypes_are_not_natively_nullable():
 
     assert isinstance(integer, d.IntegerColumn)
     assert not integer.is_nullable
-    assert missing_adapter(integer) is None
     assert isinstance(objects, d.GenericColumn)
     assert not objects.is_nullable
-    assert missing_adapter(objects) is None
 
 
 def test_float_series_is_nullable_even_without_nan():
@@ -71,7 +63,7 @@ def test_categorical_dtype_is_directly_nullable():
     assert isinstance(column, d.PandasCategoricalColumn)
     assert column.is_nullable
     assert column.dtype == dtype
-    assert np.isnan(missing_adapter(column).missing_value)
+    assert column.missing_value is d._NATIVE_MISSING
 
 
 def test_native_nullable_validation_masks_missing_values():
@@ -86,7 +78,7 @@ def test_native_nullable_validation_masks_missing_values():
     with pytest.raises(ValueError, match='within'):
         column.validate(pd.Series([-1, pd.NA, 4], dtype='Int64'))
 
-    nonnullable = missing_adapter(column).set_enabled(False)
+    nonnullable = column.observed
     with pytest.raises(ValueError, match='Missing values'):
         nonnullable.validate(pd.Series([0, pd.NA], dtype='Int64'))
 
@@ -103,14 +95,13 @@ def test_infer_missing_sets_native_nullable_flag_from_data():
     assert present.is_nullable
 
 
-def test_native_missing_adapter_separates_capability_from_state():
+def test_native_missing_capability_is_derived_from_the_domain_type():
     column = d.FloatingPointColumn(nullable=False)
-    missing = missing_adapter(column)
 
-    assert not missing.enabled
-    assert active_missing_adapter(column) is None
-    assert missing.mask([1.0, np.nan]).tolist() == [False, True]
-    assert missing.set_enabled(True).is_nullable
+    assert not column.is_nullable
+    nullable = with_missing(column)
+    assert nullable.missing_mask([1.0, np.nan]).tolist() == [False, True]
+    assert nullable.is_nullable
 
 
 def test_assume_missing_without_value_enables_native_nullability():
@@ -140,12 +131,20 @@ def test_none_remains_a_valid_explicit_missing_value():
         .unpack('domain')
     )
 
-    assert isinstance(domain, NullableColumn)
+    assert isinstance(domain, d.GenericColumn)
     assert domain.missing_value is None
 
-    output = active_missing_adapter(domain).output_domain(d.GenericColumn(object))
-    assert isinstance(output, NullableColumn)
+    output = propagate_missing(domain, d.GenericColumn(object))
+    assert isinstance(output, d.GenericColumn)
     assert output.missing_value is None
+
+
+def test_explicit_none_does_not_match_other_pandas_missing_values():
+    column = with_missing(d.GenericColumn(object), None)
+
+    assert column.missing_mask(
+        np.asarray([None, np.nan, pd.NA, 'open'], dtype=object)
+    ).tolist() == [True, False, False, False]
 
 
 def test_infer_missing_unwraps_unused_explicit_sentinel():
@@ -278,7 +277,7 @@ def test_assume_missing_wraps_only_non_native_column_types():
     values = pd.Series([1, -1, 2], dtype=np.int64)
     tracker = ColumnTracker.from_series(values).assume.missing(-1)
 
-    assert isinstance(tracker.unpack('domain'), NullableColumn)
+    assert isinstance(tracker.unpack('domain'), d.IntegerColumn)
     assert tracker.missing_value == -1
 
     native = ColumnTracker.from_series(pd.Series([1.0, 2.0]))
@@ -286,7 +285,7 @@ def test_assume_missing_wraps_only_non_native_column_types():
         native.assume.missing(-1.0)
 
 
-def test_assume_missing_value_remains_an_alias():
+def test_assume_explicit_missing_value():
     values = pd.Series([1, -1, 2], dtype=np.int64)
     column = (
         ColumnTracker.from_series(values)
@@ -294,7 +293,7 @@ def test_assume_missing_value_remains_an_alias():
         .unpack('domain')
     )
 
-    assert isinstance(column, NullableColumn)
+    assert isinstance(column, d.IntegerColumn)
     assert column.missing_value == -1
 
 
@@ -324,7 +323,26 @@ def test_explicit_sentinel_transform_normalizes_to_native_output_missing():
     assert fit.data.tolist() == [2, pd.NA, 4]
     assert fit.data.dtype == pd.Int64Dtype()
     assert fit.transformation.output_domain.is_nullable
-    assert not isinstance(fit.transformation.output_domain, NullableColumn)
+    assert isinstance(fit.transformation.output_domain, d.IntegerColumn)
+
+
+def test_transform_preserves_sentinel_when_output_has_no_native_missing():
+    values = np.asarray(['a', 'N/A', 'b'], dtype=object)
+    fit = (
+        ColumnTracker(
+            d.FiniteUnorderedColumn(['a', 'N/A', 'b']),
+            data=values,
+        )
+        .assume.missing('N/A')
+        .transform.map(
+            [1, 2],
+            d.FiniteOrderedColumn([1, 2]),
+        )
+        .finish()
+    )
+
+    assert fit.data.tolist() == [1, 'N/A', 2]
+    assert fit.transformation.output_domain.missing_value == 'N/A'
 
 
 def test_explicit_sentinel_inference_uses_only_observed_values():
@@ -332,7 +350,7 @@ def test_explicit_sentinel_inference_uses_only_observed_values():
     tracker = ColumnTracker.from_series(values).assume.missing(-1)
 
     inferred = tracker.infer.lb()
-    assert inferred.value_domain.lb == 2
+    assert inferred.lb == 2
 
     fit = tracker.infer.quantile_discretize(2).finish()
     assert fit.data.tolist() == [0, pd.NA, 1]
@@ -349,27 +367,43 @@ def test_finite_sentinel_is_removed_from_value_support():
         .unpack('domain')
     )
 
-    assert column.value_domain.values.tolist() == ['open', 'closed']
+    assert column.values.tolist() == ['open', 'closed']
     column.validate(values)
 
 
 def test_explicit_nullable_domain_delegates_value_metadata():
     value_domain = d.IntegerColumn(0, 10)
-    column = NullableColumn(value_domain, -1)
+    column = with_missing(value_domain, -1)
 
+    assert isinstance(column, d.IntegerColumn)
     assert column.ordered == value_domain.ordered
     assert column.is_continuous == value_domain.is_continuous
     assert column.is_bounded == value_domain.is_bounded
     assert column.decimals == value_domain.decimals
 
 
+def test_missing_marker_is_part_of_domain_equality():
+    assert with_missing(d.IntegerColumn(), -1) != with_missing(
+        d.IntegerColumn(),
+        -2,
+    )
+
+
 def test_finite_explicit_nullable_domain_excludes_missing_from_support():
-    column = NullableColumn(d.FiniteUnorderedColumn(['a', 'b']), 'N/A')
+    column = with_missing(d.FiniteUnorderedColumn(['a', 'b']), 'N/A')
 
     assert column.cardinality == 2
     assert column.index(['b', 'N/A', 'unknown']).tolist() == [1, -1, -1]
     assert column.at([0, 1]).tolist() == ['a', 'b']
     assert column.values.tolist() == ['a', 'b']
+
+
+def test_finite_integer_missing_marker_must_be_outside_observed_support():
+    column = with_missing(d.IntegerColumn(0, 2), -1)
+
+    assert column.cardinality == 3
+    with pytest.raises(ValueError, match='must not also belong'):
+        with_missing(d.IntegerColumn(0, 2), 1)
 
 
 @pytest.mark.parametrize(
@@ -383,16 +417,21 @@ def test_finite_explicit_nullable_domain_excludes_missing_from_support():
             'a',
         ),
         (d.UnorderedIntegerColumn(3), 1),
-        (NullableColumn(d.FiniteUnorderedColumn(['a', 'b']), 'N/A'), 'N/A'),
+        (with_missing(d.FiniteUnorderedColumn(['a', 'b']), 'N/A'), 'N/A'),
     ],
 )
 def test_finite_domain_index_returns_int_for_scalar(domain, value):
     assert type(domain.index(value)) is int
 
 
-def test_finite_value_domain_cannot_also_contain_missing_value():
-    with pytest.raises(ValueError, match='must not also belong'):
-        NullableColumn(d.FiniteUnorderedColumn(['a', 'N/A']), 'N/A')
+def test_finite_value_domain_removes_the_declared_missing_value():
+    column = with_missing(
+        d.FiniteUnorderedColumn(['a', 'N/A']),
+        'N/A',
+    )
+
+    assert column.values.tolist() == ['a']
+    assert column.missing_value == 'N/A'
 
 
 def test_categorical_value_can_be_transformed_to_native_missing():
@@ -527,8 +566,8 @@ def test_assumption_after_fill_missing_restricts_nullable_input_domain():
     )
 
     input_column = fit.transformation.input_domain['count']
-    assert isinstance(input_column, NullableColumn)
-    assert input_column.value_domain.lb == 0
+    assert isinstance(input_column, d.IntegerColumn)
+    assert input_column.lb == 0
     fit.transformation.validate(source)
 
 
@@ -568,7 +607,7 @@ def test_nullable_filter_uses_domain_flag_not_observed_null_count():
 
 def test_fill_missing_distribution_pullback_is_unsupported():
     transformation = FillMissing(
-        NullableColumn(d.IntegerColumn(), -1),
+        with_missing(d.IntegerColumn(), -1),
         0,
     )
 

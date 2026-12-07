@@ -11,10 +11,8 @@ import numpy as np
 from dicer import domain as d
 from dicer.domain import Column, Frame
 from dicer.missing import (
-    active_missing_adapter,
-    assume_missing,
     infer_missing,
-    observed_domain,
+    with_missing,
     _UNSET as _MISSING_VALUE_UNSET
 )
 
@@ -39,11 +37,11 @@ class ObservedColumn:
 def _complete_cases(primary_domain, primary, observations):
     """Align primary and auxiliary observations on jointly observed rows."""
     primary = np.asarray(primary)
-    keep = np.ones(len(primary), dtype=bool)
 
-    missing = active_missing_adapter(primary_domain)
-    if missing is not None:
-        keep &= ~missing.mask(primary)
+    if primary_domain.is_nullable:
+        keep = ~primary_domain.missing_mask(primary)
+    else:
+        keep = np.ones(len(primary), dtype=bool)
 
     aligned = {}
     for name, observation in observations.items():
@@ -52,14 +50,13 @@ def _complete_cases(primary_domain, primary, observations):
             raise ValueError(
                 f'{name} observations must align with inference data.'
             )
-        missing = active_missing_adapter(observation.domain)
-        if missing is not None:
-            keep &= ~missing.mask(values)
+        if observation.domain.is_nullable:
+            keep &= ~observation.domain.missing_mask(values)
         aligned[name] = (observation, values)
 
     filtered = {
         name: ObservedColumn(
-            observed_domain(observation.domain),
+            observation.domain.observed,
             values[keep],
         )
         for name, (observation, values) in aligned.items()
@@ -100,7 +97,7 @@ class Descriptor:
 class ColumnAssumptions(Descriptor):
     def missing(self, value=_MISSING_VALUE_UNSET):
         """Allow native missing values or declare an explicit sentinel."""
-        nullable = assume_missing(self.domain, value)
+        nullable = with_missing(self.domain, value)
         return self._finalize_assume(nullable)
 
 class ColumnInferences(Descriptor):
@@ -115,13 +112,6 @@ class ColumnInferences(Descriptor):
 
     def _validate_data(self, data):
         return np.asarray(data)
-
-    def _get_data(self, data=None):
-        data = np.asarray(self._get_raw_data(data))
-        adapter = active_missing_adapter(self.domain)
-        if adapter is None:
-            return data
-        return data[~adapter.mask(data)]
 
     def missing(self, data=None):
         """Infer whether a native or declared missing value occurs in data."""
@@ -138,7 +128,7 @@ class ColumnInferences(Descriptor):
 
 class ColumnTransformations(Descriptor):
     def _inverse_projection(self, other_domain):
-        assert self.domain == other_domain
+        assert self.domain.observed == other_domain
         return None
 
     def fill_missing(self, fill_value):
@@ -158,27 +148,24 @@ def _descriptor_domain(domain_or_tracker):
     return domain_or_tracker
 
 
+def _assumptions_for(domain_or_tracker):
+    descriptor_domain = _descriptor_domain(domain_or_tracker)
+    if isinstance(descriptor_domain, Column):
+        descriptor_domain = descriptor_domain.observed
+    return descriptor_domain._Assumptions(domain_or_tracker)
+
+
 def _transformations_for(domain_or_tracker):
     descriptor_domain = _descriptor_domain(domain_or_tracker)
-    if (
-        isinstance(descriptor_domain, Column)
-        and active_missing_adapter(descriptor_domain) is not None
-    ):
-        from dicer.transform.missing import MissingColumnTransformations
-
-        return MissingColumnTransformations(domain_or_tracker)
+    if isinstance(descriptor_domain, Column):
+        descriptor_domain = descriptor_domain.observed
     return descriptor_domain._Transformations(domain_or_tracker)
 
 
 def _inferences_for(domain_or_tracker):
     descriptor_domain = _descriptor_domain(domain_or_tracker)
-    if (
-        isinstance(descriptor_domain, Column)
-        and active_missing_adapter(descriptor_domain) is not None
-    ):
-        from dicer.infer.missing import MissingColumnInferences
-
-        return MissingColumnInferences(domain_or_tracker)
+    if isinstance(descriptor_domain, Column):
+        descriptor_domain = descriptor_domain.observed
     return descriptor_domain._Inferences(domain_or_tracker)
 
 
@@ -189,7 +176,16 @@ def A(assumption):
 
    @wraps(assumption)
    def _assumption(self, *args, **kwargs):
-       new_domain = assumption(self.domain, *args, **kwargs)
+       new_domain = assumption(
+           self.domain.observed,
+           *args,
+           **kwargs,
+       )
+       if self.domain.is_nullable:
+           new_domain = with_missing(
+               new_domain,
+               self.domain.missing_value,
+           )
        return self._finalize_assume(new_domain)
 
    return _assumption
@@ -198,7 +194,12 @@ def A(assumption):
 def T(transformation_method):
     @wraps(transformation_method)
     def transformation(self: ColumnTransformations, *args, **kwargs):
-        t = transformation_method(self.domain, *args, **kwargs)
+        input_domain = self.domain
+        t = transformation_method(
+            input_domain.observed,
+            *args,
+            **kwargs,
+        )
         if isinstance(t, tuple):
             assert len(t) == 2
             t, t_inv = t
@@ -212,48 +213,69 @@ def T(transformation_method):
                     [t_inv, projection],
                 )
             t = t.with_inverse(t_inv)
+        if input_domain.is_nullable:
+            from dicer.transform.missing import lift_transformation
+
+            t = lift_transformation(t, input_domain)
         return self._finalize_transform(t)
 
     return transformation
 
 
-def _run_inference(
-    inferences,
-    infer_method,
-    *args,
-    data,
-    primary_domain=None,
-    **kwargs,
-):
-    observations = {
-        name: value
-        for name, value in kwargs.items()
-        if isinstance(value, ObservedColumn)
-    }
-    data, observations = _complete_cases(
-        inferences.domain if primary_domain is None else primary_domain,
-        data,
-        observations,
-    )
-    data = inferences._validate_data(data)
-    kwargs.update(observations)
-    return infer_method(
-        inferences._domain_or_tracker,
-        data,
-        *args,
-        **kwargs,
-    )
-
-
 def I(infer_method):
     @wraps(infer_method)
     def inference(self: ColumnInferences, *args, data=None, **kwargs):
-        return _run_inference(
-            self,
-            infer_method,
+        observations = {
+            name: value
+            for name, value in kwargs.items()
+            if isinstance(value, ObservedColumn)
+        }
+        data, observations = _complete_cases(
+            self.domain,
+            self._get_raw_data(data),
+            observations,
+        )
+        data = self._validate_data(data)
+        kwargs.update(observations)
+
+        if not self.domain.is_nullable:
+            return infer_method(
+                self._domain_or_tracker,
+                data,
+                *args,
+                **kwargs,
+            )
+
+        fit_tracker = ColumnTracker(self.domain.observed)
+        result = infer_method(
+            fit_tracker,
+            data,
             *args,
-            data=self._get_raw_data(data),
             **kwargs,
+        )
+        if isinstance(result, Column):
+            return self._finalize_assume(with_missing(
+                result,
+                self.domain.missing_value,
+            ))
+
+        result_domain = result.unpack('domain')
+        transformation = result.unpack('transformations')
+        if transformation is None:
+            return self._finalize_assume(with_missing(
+                result_domain,
+                self.domain.missing_value,
+            ))
+
+        from dicer.transform.missing import lift_transformation
+
+        input_domain = with_missing(
+            transformation.input_domain,
+            self.domain.missing_value,
+        )
+        tracker = self._tracker._with_domain(input_domain)
+        return tracker._apply_transform(
+            lift_transformation(transformation, input_domain)
         )
 
     return inference
@@ -283,8 +305,10 @@ def register_transform(domain_cls):
 
 def register_assume(domain_cls):
     def decorator(descriptor_cls):
+        def assume(self):
+            return _assumptions_for(self)
         domain_cls._Assumptions = descriptor_cls
-        domain_cls.assume = property(descriptor_cls)
+        domain_cls.assume = property(assume)
         return descriptor_cls
 
     return decorator
@@ -349,7 +373,7 @@ class Tracker:
     
     @property
     def assume(self):
-        return self._tracked_domain._Assumptions(self)
+        return _assumptions_for(self)
     
     @property
     def transform(self):
@@ -701,6 +725,12 @@ class FrameTracker(Tracker):
 # -----------------------------------------------------------------
 #                     DESCRIPTORS FOR FRAMES
 # -----------------------------------------------------------------
+
+
+# Missing-specific transforms such as fill_missing are available on every
+# column. More specific descriptors registered by transform modules inherit
+# them.
+register_transform(Column)(ColumnTransformations)
 
 
 class FrameDescriptor(Descriptor):

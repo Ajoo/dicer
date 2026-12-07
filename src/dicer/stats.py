@@ -14,7 +14,6 @@ from scipy.stats._distn_infrastructure import (
 )
 
 from dicer import domain as d
-from dicer.missing import observed_domain
 
 
 ScipyFrozen: TypeAlias = rv_frozen
@@ -51,7 +50,7 @@ class Distribution:
     domain: d.Column
 
     def __post_init__(self):
-        self.domain = observed_domain(self.domain)
+        self.domain = self.domain.observed
 
     # at minimum must implement ppf and pdf / pmf
     def pdf(self, x):
@@ -373,7 +372,7 @@ class ScipyWrapped(rv_frozen):
             lb, ub = dist.support()
             domain = self._DefaultDomain(np.min(lb), np.max(ub))
 
-        self.domain = observed_domain(domain)
+        self.domain = domain.observed
         self.dist = dist.dist
         self.args = dist.args
         self.kwds = dist.kwds

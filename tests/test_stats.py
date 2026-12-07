@@ -5,6 +5,7 @@ from scipy.stats import norm, truncnorm, poisson, uniform
 from scipy.integrate import quad
 
 from dicer import domain as d
+from dicer.missing import with_missing
 from dicer.stats import (
     FiniteOrderedSupportDistribution,
     FiniteSupportDistribution,
@@ -41,7 +42,7 @@ def test_distribution_domains_are_observed_value_domains():
 
     values = d.FiniteUnorderedColumn(['a', 'b'])
     sentinel = FiniteSupportDistribution(
-        d.NullableColumn(values, 'N/A'),
+        with_missing(values, 'N/A'),
         [0.25, 0.75],
     )
     assert sentinel.domain == values

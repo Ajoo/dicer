@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from copy import copy
-from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -13,11 +12,10 @@ from dicer import domain
 _UNSET = object()
 
 
-def _supports_native_missing(value_domain):
+def native_missing_value(value_domain):
+    """Return a dtype's native missing marker, if it has one."""
     if value_domain.event_size != 1:
-        return False
-    if isinstance(value_domain, domain.NullableColumn):
-        return False
+        return _UNSET
     if isinstance(
         value_domain,
         (
@@ -26,206 +24,66 @@ def _supports_native_missing(value_domain):
             domain.PandasCategoricalColumn,
         ),
     ):
-        return True
-    if isinstance(value_domain, domain.FiniteOrderedColumn):
-        return pd.api.types.is_float_dtype(value_domain.dtype)
-    return domain._is_pandas_nullable_dtype(value_domain.dtype)
+        if isinstance(value_domain.dtype, ExtensionDtype):
+            return value_domain.dtype.na_value
+        return np.nan
+    if (
+        isinstance(value_domain, domain.FiniteOrderedColumn)
+        and pd.api.types.is_float_dtype(value_domain.dtype)
+    ):
+        return np.nan
+    if domain._is_pandas_nullable_dtype(value_domain.dtype):
+        return value_domain.dtype.na_value
+    return _UNSET
 
 
-def _make_native_nullable(value_domain):
+def with_missing(value_domain, missing_value=_UNSET):
+    """Return a copy with one native or explicitly declared missing marker."""
     if value_domain.event_size != 1:
         raise NotImplementedError(
-            'This transformation cannot preserve a missing scalar in a '
-            'structured output.'
+            'Missing values are only supported for scalar columns.'
         )
-    adapter = missing_adapter(value_domain)
-    if isinstance(adapter, NativeMissing):
-        return adapter.set_enabled(True)
 
-    if isinstance(
-        value_domain,
-        (domain.IntegerColumn, domain.UnorderedIntegerColumn),
-    ):
-        result = copy(value_domain)
-        result.dtype = pd.Int64Dtype()
-        result.is_nullable = True
-        return result
-
-    raise NotImplementedError(
-        f'{type(value_domain).__name__} cannot represent preserved missing '
-        'values. Fill missing values before this transformation.'
-    )
-
-
-@dataclass(frozen=True)
-class NativeMissing:
-    domain: domain.Column
-    native = True
-
-    @property
-    def enabled(self):
-        return self.domain.is_nullable
-
-    @property
-    def value_domain(self):
-        return self.set_enabled(False)
-
-    @property
-    def missing_value(self):
-        if isinstance(self.domain.dtype, ExtensionDtype):
-            return self.domain.dtype.na_value
-        return np.nan
-
-    def mask(self, values):
-        return pd.isna(values)
-
-    def set_enabled(self, enabled):
-        result = copy(self.domain)
-        result.is_nullable = bool(enabled)
-        return result
-
-    def rewrap(self, value_domain):
-        return _make_native_nullable(value_domain)
-
-    def output_domain(self, value_domain):
-        return self.rewrap(value_domain)
-
-    def restore(self, observed, missing):
-        result = np.empty(missing.size, dtype=object)
-        result[:] = self.missing_value
-        result[~missing] = observed
-
-        if isinstance(self.domain, domain.PandasCategoricalColumn):
-            return pd.Categorical(result, dtype=self.domain.dtype)
-        if isinstance(self.domain.dtype, ExtensionDtype):
-            return pd.array(result, dtype=self.domain.dtype)
-        dtype = np.float64 if self.domain.dtype is None else self.domain.dtype
-        return np.asarray(result, dtype=dtype)
-
-    def replace(self, values, fill_value):
-        if isinstance(self.domain.dtype, ExtensionDtype):
-            return pd.array(values, dtype=self.domain.dtype).fillna(fill_value)
-
-        result = np.array(values, copy=True)
-        result[self.mask(result)] = fill_value
-        return result
-
-
-@dataclass(frozen=True)
-class SentinelMissing:
-    domain: domain.NullableColumn
-    native = False
-    enabled = True
-
-    @property
-    def value_domain(self):
-        return self.domain.value_domain
-
-    @property
-    def missing_value(self):
-        return self.domain.missing_value
-
-    def mask(self, values):
-        values = np.asarray(values)
-        if pd.isna(self.missing_value):
-            return pd.isna(values)
-
-        missing = pd.isna(values)
-        matches = np.zeros(values.shape, dtype=bool)
-        matches[~missing] = values[~missing] == self.missing_value
-        return matches
-
-    def set_enabled(self, enabled):
-        return self.domain if enabled else self.value_domain
-
-    def rewrap(self, value_domain):
-        return domain.NullableColumn(value_domain, self.missing_value)
-
-    def output_domain(self, value_domain):
-        adapter = missing_adapter(value_domain)
-        if isinstance(adapter, NativeMissing) or isinstance(
-            value_domain,
-            (domain.IntegerColumn, domain.UnorderedIntegerColumn),
-        ):
-            return _make_native_nullable(value_domain)
-        return self.rewrap(value_domain)
-
-    def restore(self, observed, missing):
-        result = np.empty(missing.size, dtype=object)
-        result[:] = self.missing_value
-        result[~missing] = observed
-        return result
-
-    def replace(self, values, fill_value):
-        result = np.array(values, copy=True)
-        result[self.mask(result)] = fill_value
-        return result
-
-
-def missing_adapter(value_domain):
-    """Return the missing representation supported by a domain, if any."""
-    if isinstance(value_domain, domain.NullableColumn):
-        return SentinelMissing(value_domain)
-    if _supports_native_missing(value_domain):
-        return NativeMissing(value_domain)
-    return None
-
-
-def active_missing_adapter(value_domain):
-    adapter = missing_adapter(value_domain)
-    if adapter is None or not adapter.enabled:
-        return None
-    return adapter
-
-
-def observed_domain(value_domain):
-    """Return the domain conditional on the value being observed."""
-    adapter = active_missing_adapter(value_domain)
-    return value_domain if adapter is None else adapter.value_domain
-
-
-def observed_values(value_domain, values):
-    values = np.asarray(values)
-    adapter = missing_adapter(value_domain)
-
-    if adapter is None:
-        if np.any(pd.isna(values)):
-            raise ValueError('Missing values are not allowed by this domain.')
-        return values
-
-    missing = adapter.mask(values)
-    if not adapter.enabled:
-        if np.any(missing):
-            raise ValueError('Missing values are not allowed by this domain.')
-        return values
-    return values[~missing]
-
-
-def assume_missing(value_domain, value=_UNSET):
-    """Enable native missingness or declare one explicit sentinel."""
-    adapter = missing_adapter(value_domain)
-
-    if value is _UNSET:
-        if adapter is None:
+    native = native_missing_value(value_domain)
+    if missing_value is _UNSET or missing_value is domain._NATIVE_MISSING:
+        if native is _UNSET:
             raise TypeError(
                 f'{type(value_domain).__name__} requires an explicit '
                 'missing value.'
             )
-        return adapter.set_enabled(True)
+        stored_value = domain._NATIVE_MISSING
+    else:
+        is_pandas_missing = domain._is_missing_scalar(missing_value)
+        if native is not _UNSET and domain.missing_values_equal(
+            native,
+            missing_value,
+        ):
+            stored_value = domain._NATIVE_MISSING
+        else:
+            if is_pandas_missing and missing_value is not None:
+                raise ValueError(
+                    'This dtype has no native representation for the '
+                    'requested missing value.'
+                )
+            stored_value = missing_value
 
-    domain._is_missing_scalar(value)
-
-    if isinstance(adapter, SentinelMissing):
-        if not domain.missing_values_equal(adapter.missing_value, value):
+    if value_domain.is_nullable:
+        if domain.missing_values_equal(
+            value_domain.missing_value,
+            stored_value,
+        ):
+            return value_domain
+        if value_domain.missing_value is domain._NATIVE_MISSING:
             raise ValueError(
-                'Column already has a different missing value: '
-                f'{adapter.missing_value!r}.'
+                'This column type already has a native missing '
+                'representation and cannot declare a second sentinel.'
             )
-        return value_domain
+        raise ValueError(
+            'Column already has a different missing value: '
+            f'{value_domain.missing_value!r}.'
+        )
 
-    if isinstance(adapter, NativeMissing):
-        if domain.missing_values_equal(value, adapter.missing_value):
-            return adapter.set_enabled(True)
+    if native is not _UNSET and stored_value is not domain._NATIVE_MISSING:
         if isinstance(value_domain, domain.PandasCategoricalColumn):
             raise ValueError(
                 'Pandas categorical columns have a native missing '
@@ -237,21 +95,74 @@ def assume_missing(value_domain, value=_UNSET):
             'and cannot declare a second sentinel.'
         )
 
+    marker = native if stored_value is domain._NATIVE_MISSING else stored_value
     if isinstance(value_domain, domain.FiniteColumn):
         try:
-            index = value_domain.index(value)
+            index = value_domain.index(marker)
         except (TypeError, ValueError):
             index = -1
         if index >= 0:
-            value_domain = value_domain.without_value(value)
-    return domain.NullableColumn(value_domain, value)
+            value_domain = value_domain.without_value(marker)
+    elif value_domain.finite:
+        try:
+            index = value_domain.index(marker)
+        except (TypeError, ValueError):
+            index = -1
+        if index >= 0:
+            raise ValueError(
+                'missing_value must not also belong to the finite domain.'
+            )
+
+    result = copy(value_domain)
+    result.missing_value = stored_value
+    return result
+
+
+def propagate_missing(input_domain, output_domain):
+    """Propagate an input marker to an ordinary transformation output."""
+    if not input_domain.is_nullable:
+        return output_domain
+    if output_domain.event_size != 1:
+        raise NotImplementedError(
+            'This transformation cannot preserve a missing scalar in a '
+            'structured output.'
+        )
+
+    native = native_missing_value(output_domain)
+    if native is not _UNSET:
+        return with_missing(output_domain)
+
+    if isinstance(
+        output_domain,
+        (domain.IntegerColumn, domain.UnorderedIntegerColumn),
+    ):
+        output_domain = copy(output_domain)
+        output_domain.dtype = pd.Int64Dtype()
+        return with_missing(output_domain)
+
+    return with_missing(output_domain, input_domain.missing_value)
+
+
+def replace_missing(value_domain, values, fill_value):
+    if isinstance(value_domain.dtype, ExtensionDtype):
+        return pd.array(values, dtype=value_domain.dtype).fillna(fill_value)
+
+    result = np.array(values, copy=True)
+    result[value_domain.missing_mask(result)] = fill_value
+    return result
 
 
 def infer_missing(value_domain, values):
-    adapter = missing_adapter(value_domain)
-    if adapter is None:
-        raise TypeError(
-            f'{type(value_domain).__name__} has no intrinsic missing value '
-            'to infer.'
-        )
-    return adapter.set_enabled(np.any(adapter.mask(values)))
+    if value_domain.is_nullable:
+        candidate = value_domain
+    else:
+        if native_missing_value(value_domain) is _UNSET:
+            raise TypeError(
+                f'{type(value_domain).__name__} has no intrinsic missing '
+                'value to infer.'
+            )
+        candidate = with_missing(value_domain)
+
+    if np.any(candidate.missing_mask(values)):
+        return candidate
+    return candidate.observed

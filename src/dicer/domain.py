@@ -10,6 +10,10 @@ import pandas as pd
 from pandas.api.extensions import ExtensionDtype
 
 
+_NO_MISSING = object()
+_NATIVE_MISSING = object()
+
+
 def _is_missing_scalar(value) -> bool:
     """Return whether one scalar is a pandas-style missing value."""
     result = pd.isna(value)
@@ -52,20 +56,40 @@ class Column:
     ordered: ClassVar[bool]
     dtype = None
     event_shape: ClassVar[tuple[int, ...]] = ()
-    is_nullable: bool = False
+    missing_value = _NO_MISSING
+
+    @property
+    def is_nullable(self):
+        return self.missing_value is not _NO_MISSING
+
+    @property
+    def observed(self):
+        if not self.is_nullable:
+            return self
+        result = copy(self)
+        result.missing_value = _NO_MISSING
+        return result
 
     def missing_mask(self, values):
-        from dicer.missing import missing_adapter
+        values = np.asarray(values)
+        if not self.is_nullable:
+            return np.zeros(values.shape, dtype=bool)
+        if self.missing_value is _NATIVE_MISSING:
+            return pd.isna(values)
+        if self.missing_value is None:
+            return values == None
 
-        adapter = missing_adapter(self)
-        if adapter is None:
-            return np.zeros(np.asarray(values).shape, dtype=bool)
-        return adapter.mask(values)
+        missing = pd.isna(values)
+        matches = np.zeros(values.shape, dtype=bool)
+        matches[~missing] = values[~missing] == self.missing_value
+        return matches
 
     def observed_values(self, values):
-        from dicer.missing import observed_values
-
-        return observed_values(self, values)
+        values = np.asarray(values)
+        observed = values[~self.missing_mask(values)]
+        if np.any(pd.isna(observed)):
+            raise ValueError('Missing values are not allowed by this domain.')
+        return observed
 
     @property
     def event_size(self):
@@ -94,10 +118,11 @@ class Column:
 
         logical_dtype = getattr(dtype, 'numpy_dtype', dtype)
         if pd.api.types.is_integer_dtype(dtype):
-            value_domain = IntegerColumn.from_dtype(logical_dtype)
-            value_domain.dtype = dtype
-            value_domain.is_nullable = _is_pandas_nullable_dtype(dtype)
-            return value_domain
+            column = IntegerColumn.from_dtype(logical_dtype)
+            column.dtype = dtype
+            if _is_pandas_nullable_dtype(dtype):
+                column.missing_value = _NATIVE_MISSING
+            return column
         elif pd.api.types.is_float_dtype(dtype):
             return ContinuousColumn.from_dtype(dtype)
         elif pd.api.types.is_complex_dtype(dtype):
@@ -111,150 +136,6 @@ class Column:
         if not hasattr(series, 'dtype'):
             series = np.asarray(series)
         return Column.from_dtype(series.dtype)
-
-
-class NullableColumn(Column):
-    """A scalar value domain with an explicitly declared missing marker."""
-
-    is_nullable: ClassVar[bool] = True
-
-    def __init__(self, value_domain: Column, missing_value):
-        from dicer.missing import missing_adapter
-
-        if isinstance(value_domain, NullableColumn):
-            raise TypeError('value_domain must not itself be nullable.')
-        if missing_adapter(value_domain) is not None:
-            raise TypeError(
-                f'{type(value_domain).__name__} already has a native missing '
-                'representation; normalize sentinels with as_missing_value.'
-            )
-        if value_domain.event_size != 1:
-            raise NotImplementedError(
-                'Nullable structured columns are not supported.'
-            )
-        _is_missing_scalar(missing_value)
-        self.value_domain = value_domain
-        self.missing_value = missing_value
-        self.dtype = value_domain.dtype
-
-        if value_domain.finite:
-            try:
-                index = value_domain.index(missing_value)
-            except (TypeError, ValueError):
-                index = -1
-            if index >= 0:
-                raise ValueError(
-                    'missing_value must not also belong to the finite '
-                    'value_domain.'
-                )
-
-    @property
-    def ordered(self):
-        return getattr(self.value_domain, 'ordered', False)
-
-    @property
-    def is_ordered(self):
-        return getattr(self.value_domain, 'is_ordered', False)
-
-    @property
-    def is_continuous(self):
-        return getattr(self.value_domain, 'is_continuous', False)
-
-    @property
-    def is_bounded(self):
-        return getattr(self.value_domain, 'is_bounded', False)
-
-    @property
-    def is_bounded_left(self):
-        return getattr(self.value_domain, 'is_bounded_left', False)
-
-    @property
-    def is_bounded_right(self):
-        return getattr(self.value_domain, 'is_bounded_right', False)
-
-    @property
-    def decimals(self):
-        return self.value_domain.decimals
-
-    @property
-    def cardinality(self):
-        return self.value_domain.cardinality
-
-    @property
-    def finite(self):
-        return self.value_domain.finite
-
-    @property
-    def is_finite(self):
-        return self.finite
-
-    def check_dtype(self, dtype):
-        return self.value_domain.check_dtype(dtype)
-
-    def validate(self, values) -> None:
-        values = np.asarray(values)
-        missing = self.missing_mask(values)
-        observed = values[~missing]
-        if observed.size:
-            self.value_domain.validate(observed)
-
-    def with_value_domain(self, value_domain):
-        return NullableColumn(value_domain, self.missing_value)
-
-    def with_new_bounds(self, lower_bound=None, upper_bound=None):
-        return self.with_value_domain(self.value_domain.with_new_bounds(
-            lower_bound=lower_bound,
-            upper_bound=upper_bound,
-        ))
-
-    @property
-    def values(self):
-        if not self.finite:
-            raise AttributeError('An infinite nullable domain has no enumeration.')
-        return self.value_domain.values
-
-    def index(self, values, last=False):
-        if not self.finite:
-            raise ValueError('Cannot index a nullable domain with infinite support.')
-        scalar = np.isscalar(values) or values is pd.NA
-        values = np.asarray([values] if scalar else values)
-        missing = self.missing_mask(values)
-        indexes = np.full(values.size, -1, dtype=np.intp)
-        observed = np.flatnonzero(~missing)
-        if observed.size:
-            indexes[observed] = self.value_domain.index(
-                values[observed],
-                last=last,
-            )
-        return int(indexes[0]) if scalar else indexes
-
-    def at(self, indexes):
-        if not self.finite:
-            raise ValueError('Cannot enumerate a nullable domain with infinite support.')
-        scalar = np.isscalar(indexes)
-        indexes = np.asarray([indexes] if scalar else indexes)
-        if not np.issubdtype(indexes.dtype, np.integer):
-            raise TypeError('Indexes must be integers.')
-        if np.any((indexes < 0) | (indexes >= self.cardinality)):
-            raise ValueError('Indexes must lie in [0, cardinality).')
-
-        values = self.value_domain.at(indexes)
-        return values.item() if scalar else values
-
-    def __eq__(self, other):
-        if type(self) is not type(other):
-            return NotImplemented
-        return (
-            self.value_domain == other.value_domain
-            and self.dtype == other.dtype
-            and missing_values_equal(self.missing_value, other.missing_value)
-        )
-
-    def __repr__(self):
-        return (
-            f'nullable[{self.value_domain!r}; '
-            f'missing={self.missing_value!r}]'
-        )
 
 
 class MaybeFinite(Protocol):
@@ -332,7 +213,10 @@ class OrderedColumn(Column): # i.e., numerical
         return (
             (self.lb == other.lb)
             and (self.ub == other.ub)
-            and (self.is_nullable == other.is_nullable)
+            and missing_values_equal(
+                self.missing_value,
+                other.missing_value,
+            )
         )
 
 
@@ -458,13 +342,14 @@ class ContinuousColumn(OrderedColumn):
         self._validate_bounds(lower_bound, upper_bound)
         self.lb = lower_bound
         self.ub = upper_bound
-        self.is_nullable = bool(nullable)
+        if nullable:
+            self.missing_value = _NATIVE_MISSING
 
     @staticmethod
     def from_dtype(dtype):
         self = FloatingPointColumn()
         self.dtype = dtype
-        self.is_nullable = True
+        self.missing_value = _NATIVE_MISSING
         return self
     
     
@@ -527,7 +412,7 @@ class FixedPointColumn(FinitePrecisionMixin, ContinuousColumn):
         ub = floor(domain.ub * h)/h if np.isfinite(domain.ub) else domain.ub
         result = FixedPointColumn(decimals, lb, ub)
         result.dtype = domain.dtype
-        result.is_nullable = domain.is_nullable
+        result.missing_value = domain.missing_value
         return result
     
 
@@ -535,7 +420,8 @@ class GenericColumn(Column):
 
     def __init__(self, dtype):
         self.dtype = dtype
-        self.is_nullable = _is_pandas_nullable_dtype(dtype)
+        if _is_pandas_nullable_dtype(dtype):
+            self.missing_value = _NATIVE_MISSING
 
     @staticmethod
     def from_dtype(dtype):
@@ -598,7 +484,10 @@ class FiniteColumn(Column, MaybeFinite):
             return NotImplemented
         return (
             np.array_equal(self.values, other.values)
-            and self.is_nullable == other.is_nullable
+            and missing_values_equal(
+                self.missing_value,
+                other.missing_value,
+            )
         )
     
     def index(self, x, last=False):
@@ -620,12 +509,11 @@ class FiniteColumn(Column, MaybeFinite):
 
         values = np.delete(np.asarray(self.values), index)
         if self.ordered:
-            return FiniteOrderedColumn(values, nullable=self.is_nullable)
-        return FiniteUnorderedColumn(
-            values,
-            dtype=self.dtype,
-            nullable=self.is_nullable,
-        )
+            result = FiniteOrderedColumn(values)
+        else:
+            result = FiniteUnorderedColumn(values, dtype=self.dtype)
+        result.missing_value = self.missing_value
+        return result
 
 
 class PandasCategoricalColumn(FiniteColumn):
@@ -633,7 +521,8 @@ class PandasCategoricalColumn(FiniteColumn):
 
     def __init__(self, dtype: pd.CategoricalDtype, nullable=True):
         self.dtype = dtype
-        self.is_nullable = bool(nullable)
+        if nullable:
+            self.missing_value = _NATIVE_MISSING
 
     @property
     def values(self):
@@ -672,7 +561,9 @@ class PandasCategoricalColumn(FiniteColumn):
             self.dtype.categories.delete(index),
             ordered=self.ordered,
         )
-        return PandasCategoricalColumn(dtype, nullable=self.is_nullable)
+        result = PandasCategoricalColumn(dtype, nullable=False)
+        result.missing_value = self.missing_value
+        return result
     
     @property
     def ordered(self):
@@ -708,7 +599,10 @@ class PandasCategoricalColumn(FiniteColumn):
         return (
             self.ordered == other.ordered
             and np.array_equal(self.values, other.values)
-            and self.is_nullable == other.is_nullable
+            and missing_values_equal(
+                self.missing_value,
+                other.missing_value,
+            )
         )
     
     def __repr__(self):
@@ -722,7 +616,8 @@ class FiniteOrderedColumn(FiniteColumn):
 
     def __init__(self, values, nullable=False):
         super().__init__(np.sort(values))
-        self.is_nullable = bool(nullable)
+        if nullable:
+            self.missing_value = _NATIVE_MISSING
 
     @property
     def dtype(self):
@@ -766,7 +661,8 @@ class FiniteUnorderedColumn(FiniteColumn):
         self.dtype = self.values.dtype if dtype is None else dtype
         if nullable is None:
             nullable = _is_pandas_nullable_dtype(self.dtype)
-        self.is_nullable = bool(nullable)
+        if nullable:
+            self.missing_value = _NATIVE_MISSING
         self._index = pd.Index(self.values, tupleize_cols=False)
 
     def __eq__(self, other):
@@ -838,7 +734,8 @@ class UnorderedIntegerColumn(FiniteUnorderedColumn):
             raise TypeError('dtype must be an integer dtype.')
         if nullable is None:
             nullable = _is_pandas_nullable_dtype(self.dtype)
-        self.is_nullable = bool(nullable)
+        if nullable:
+            self.missing_value = _NATIVE_MISSING
 
     @property
     def cardinality(self):
@@ -854,7 +751,10 @@ class UnorderedIntegerColumn(FiniteUnorderedColumn):
         return (
             self.cardinality == other.cardinality
             and self.dtype == other.dtype
-            and self.is_nullable == other.is_nullable
+            and missing_values_equal(
+                self.missing_value,
+                other.missing_value,
+            )
         )
 
     def index(self, x, last=False):

@@ -10,7 +10,6 @@ from scipy.special import logit, expit
 from scipy.stats import norm
 
 from dicer import domain
-from dicer.missing import observed_domain
 from dicer.tracking import register_transform, ColumnTransformations, T
 from dicer.stats import (
     ContinuousDistribution,
@@ -55,7 +54,7 @@ class PushedForwardDistribution(OrderedDistribution):
 
     @property
     def domain(self):
-        return observed_domain(self.transformation.output_domain)
+        return self.transformation.output_domain.observed
 
     @property
     def shape(self):
@@ -990,11 +989,12 @@ class FloatingPointTransformations(ColumnTransformations):
 class FixedPointTransformations(FloatingPointTransformations):
 
     def _inverse_projection(self, other_domain):
-        if self.domain == other_domain:
+        input_domain = self.domain.observed
+        if input_domain == other_domain:
             return
         assert isinstance(other_domain, domain.FloatingPointColumn)
         return OptionalTransformationStep(
-            Round(other_domain, self.domain.decimals),
+            Round(other_domain, input_domain.decimals),
             option='fixed_point',
             default=True,
         )
