@@ -83,6 +83,20 @@ def test_native_nullable_validation_masks_missing_values():
         nonnullable.validate(pd.Series([0, pd.NA], dtype='Int64'))
 
 
+def test_scalar_column_validation():
+    d.IntegerColumn(0, 2).validate(1)
+    d.FiniteUnorderedColumn(['a', 'b']).validate('a')
+    d.PandasCategoricalColumn(
+        pd.CategoricalDtype(['a', 'b']),
+    ).validate('a')
+    Column.from_dtype(pd.Int64Dtype()).validate(pd.NA)
+
+    with pytest.raises(ValueError, match='within'):
+        d.IntegerColumn(0, 2).validate(3)
+    with pytest.raises(ValueError, match='finite domain'):
+        d.FiniteUnorderedColumn(['a', 'b']).validate('c')
+
+
 def test_infer_missing_sets_native_nullable_flag_from_data():
     absent = ColumnTracker.from_series(
         pd.Series([1.0, 2.0])
@@ -505,6 +519,64 @@ def test_native_fill_missing_preserves_pandas_dtype_and_removes_nullability():
     assert not output.is_nullable
 
 
+def test_fill_missing_extends_integer_domain():
+    values = pd.Series([0, pd.NA, 2], dtype='Int64')
+    fit = (
+        ColumnTracker.from_series(values)
+        .assume.nonnegative()
+        .transform.fill_missing(-1)
+        .finish()
+    )
+
+    assert fit.data.tolist() == [0, -1, 2]
+    assert fit.data.dtype == pd.Int64Dtype()
+    assert fit.transformation.output_domain.lb == -1
+    assert not fit.transformation.output_domain.is_nullable
+
+
+def test_domains_extend_their_own_support_with_value():
+    integer = d.IntegerColumn(0, 2).with_value(-1)
+    finite = d.FiniteUnorderedColumn(['a', 'b']).with_value('unknown')
+    categorical = d.PandasCategoricalColumn(
+        pd.CategoricalDtype(['a', 'b']),
+        nullable=False,
+    ).with_value('unknown')
+
+    assert (integer.lb, integer.ub) == (-1, 2)
+    assert finite.values.tolist() == ['a', 'b', 'unknown']
+    assert categorical.values.tolist() == ['a', 'b', 'unknown']
+
+
+def test_fill_missing_promotes_integer_storage_for_extended_bound():
+    values = np.asarray([1, 255, 3], dtype=np.uint8)
+    fit = (
+        ColumnTracker.from_series(values)
+        .assume.missing(255)
+        .transform.fill_missing(-1)
+        .finish()
+    )
+
+    assert fit.data.tolist() == [1, -1, 3]
+    assert fit.data.dtype == np.dtype(np.int16)
+    assert fit.transformation.output_domain.lb == -1
+
+
+def test_fill_missing_extends_pandas_categorical_support():
+    values = pd.Series(pd.Categorical(
+        ['open', None, 'closed'],
+        categories=['open', 'closed'],
+    ))
+    fit = ColumnTracker.from_series(values).transform.fill_missing('unknown').finish()
+
+    assert fit.data.tolist() == ['open', 'unknown', 'closed']
+    assert fit.data.categories.tolist() == ['open', 'closed', 'unknown']
+    assert fit.transformation.output_domain.values.tolist() == [
+        'open',
+        'closed',
+        'unknown',
+    ]
+
+
 @pytest.mark.parametrize(
     'strategy, expected',
     [('mean', 3.0), ('median', 3.0), ('mode', 1.0)],
@@ -548,15 +620,17 @@ def test_mean_imputation_rejects_integer_value_domain():
         tracker.infer.impute('mean')
 
 
-def test_fill_value_must_belong_to_observed_value_domain():
-    tracker = (
+def test_fill_missing_extends_explicit_sentinel_domain():
+    fit = (
         ColumnTracker.from_series(pd.Series([1, -1, 3], dtype=np.int64))
         .assume.missing(-1)
         .assume.nonnegative()
+        .transform.fill_missing(-2)
+        .finish()
     )
 
-    with pytest.raises(ValueError, match='within'):
-        tracker.transform.fill_missing(-2)
+    assert fit.data.tolist() == [1, -2, 3]
+    assert fit.transformation.output_domain.lb == -2
 
 
 def test_frame_replay_uses_fitted_native_imputation_value():

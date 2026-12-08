@@ -17,12 +17,15 @@ from dicer.missing import (
 from dicer.transform._base import Transformation
 
 
-def replace_missing(value_domain, values, fill_value):
-    if isinstance(value_domain.dtype, ExtensionDtype):
-        return pd.array(values, dtype=value_domain.dtype).fillna(fill_value)
+def replace_missing(input_domain, output_domain, values, fill_value):
+    if isinstance(output_domain, domain.PandasCategoricalColumn):
+        values = pd.Categorical(values, dtype=output_domain.dtype)
+        return values.fillna(fill_value)
+    if isinstance(output_domain.dtype, ExtensionDtype):
+        return pd.array(values, dtype=output_domain.dtype).fillna(fill_value)
 
-    result = np.array(values, copy=True)
-    result[value_domain.missing_mask(result)] = fill_value
+    result = np.array(values, dtype=output_domain.dtype, copy=True)
+    result[input_domain.missing_mask(values)] = fill_value
     return result
 
 
@@ -166,16 +169,21 @@ class FillMissing(Transformation):
             or self.input_domain.missing_mask([self.fill_value])[0]
         ):
             raise ValueError('The fill value must not be missing.')
-        self.input_domain.observed.validate([self.fill_value])
 
     def apply(self, values, random_state=None):
-        return replace_missing(self.input_domain, values, self.fill_value)
+        return replace_missing(
+            self.input_domain,
+            self.output_domain,
+            values,
+            self.fill_value,
+        )
 
     @property
     def output_domain(self):
-        return self.input_domain.observed
+        return self.input_domain.observed.with_value(self.fill_value)
 
     def restrict_output_domain(self, output_domain):
+        output_domain.validate(self.fill_value)
         input_domain = with_missing(
             output_domain,
             self.input_domain.missing_value,

@@ -101,6 +101,11 @@ class Column:
     def validate(self, values) -> None:
         """Validate values against the assumptions represented by this domain."""
 
+    def with_value(self, value):
+        """Return the smallest supported domain containing ``value``."""
+        self.validate(value)
+        return self
+
     @property
     def finite(self):
         return self.cardinality >= 0 and np.isfinite(self.cardinality)
@@ -196,6 +201,18 @@ class OrderedColumn(Column): # i.e., numerical
         self._validate_bounds(self.lb, self.ub)
         return self
 
+    def with_value(self, value):
+        if self.lb <= value <= self.ub:
+            self.validate(value)
+            return self
+
+        result = self.with_new_bounds(
+            lower_bound=min(self.lb, value),
+            upper_bound=max(self.ub, value),
+        )
+        result.validate(value)
+        return result
+
     def validate(self, values) -> None:
         values_array = np.asarray(self.observed_values(values))
         if values_array.size == 0:
@@ -268,6 +285,24 @@ class IntegerColumn(FinitePrecisionMixin, OrderedColumn, MaybeFinite):
 
         self.dtype = dtype
         return self
+
+    # TODO: figure out better dtype promotion maybe
+    def with_value(self, value):
+        result = super().with_value(value)
+        if result is self or self.dtype is None or isinstance(
+            self.dtype,
+            ExtensionDtype,
+        ):
+            return result
+
+        dtype = np.dtype(self.dtype)
+        info = np.iinfo(dtype)
+        if not info.min <= value <= info.max:
+            result.dtype = np.result_type(
+                dtype,
+                np.min_scalar_type(value),
+            )
+        return result
     
     def index(self, x, last=False):
         """ Maps from domain to [0, cardinality)
@@ -501,6 +536,21 @@ class FiniteColumn(Column, MaybeFinite):
         if not np.all(np.isin(observed, self.values)):
             raise ValueError('Values must belong to the finite domain.')
 
+    def with_value(self, value):
+        try:
+            self.validate(value)
+            return self
+        except ValueError:
+            values = np.append(self.values, value)
+
+        if self.ordered:
+            result = FiniteOrderedColumn(values)
+        else:
+            result = FiniteUnorderedColumn(values)
+        result.missing_value = self.missing_value
+        result.validate(value)
+        return result
+
     def without_value(self, value):
         """Return the same categorical domain without one supported value."""
         index = self.index(value)
@@ -559,6 +609,18 @@ class PandasCategoricalColumn(FiniteColumn):
 
         dtype = pd.CategoricalDtype(
             self.dtype.categories.delete(index),
+            ordered=self.ordered,
+        )
+        result = PandasCategoricalColumn(dtype, nullable=False)
+        result.missing_value = self.missing_value
+        return result
+
+    def with_value(self, value):
+        if self.index(value) >= 0:
+            return self
+
+        dtype = pd.CategoricalDtype(
+            self.dtype.categories.append(pd.Index([value])),
             ordered=self.ordered,
         )
         result = PandasCategoricalColumn(dtype, nullable=False)
