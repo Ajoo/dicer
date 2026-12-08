@@ -1,5 +1,6 @@
 from dicer.infer import continuous  # registers continuous inference descriptors
 from dicer.infer import categorical  # registers categorical inference descriptors
+from dicer.infer import missing  # registers nullable-column inferences
 from dicer.infer.integer import (
     IntegerInferences,
     infer_integer_genpareto_tail,

@@ -107,6 +107,9 @@ class GenericColumnAssumptions(ColumnAssumptions):
 
     @A
     def has_support(domain, values):
-        return d.FiniteUnorderedColumn(values, dtype=domain.dtype)
+        return d.FiniteUnorderedColumn(
+            values,
+            dtype=domain.dtype,
+        )
     
     

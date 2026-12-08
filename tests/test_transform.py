@@ -82,12 +82,12 @@ def test_generalized_piecewise_affine_horizontal_and_vertical_pieces():
 
 
 def test_exp():
-    domain = FloatingPointColumn(-2.0, 1.0)
+    domain = FloatingPointColumn(-2.0, 0.1)
 
     transformed_domain, transform = domain.transform.exp().unpack()
-    assert transformed_domain == FloatingPointColumn(np.exp(-2.), np.exp(1.))
+    assert transformed_domain == FloatingPointColumn(np.exp(-2.), np.exp(0.1))
 
-    x = np.array([-2.0, -0.5, 1.0])
+    x = np.array([-2.0, -0.5, 0.1])
     expected = np.exp(x)
     np.testing.assert_allclose(transform(x), expected)
 

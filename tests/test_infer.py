@@ -1,6 +1,7 @@
 """Comprehensive tests for dicer.infer — inference methods for floating-point domains."""
 
 import numpy as np
+import pandas as pd
 import pytest
 from scipy.stats import truncnorm, truncexpon
 
@@ -17,6 +18,7 @@ from dicer.transform.continuous import (
     Round,
     Unclip,
 )
+from dicer.transform.missing import MissingAwareTransformation
 from dicer.tracking import Tracker
 from dicer.infer import (
     quantile_discretize as _quantile_discretize,
@@ -109,8 +111,14 @@ class TestClipInference:
         )
         transform = result.unpack('transformations')
 
-        assert transform.output_domain == FloatingPointColumn(-1.0, 1.0)
-        assert transform.inverse.output_domain == FloatingPointColumn()
+        assert transform.output_domain == FloatingPointColumn(
+            -1.0,
+            1.0,
+            nullable=True,
+        )
+        assert transform.inverse.output_domain == FloatingPointColumn(
+            nullable=True,
+        )
         np.testing.assert_allclose(
             transform.inverse.left_dist.support(),
             [-np.inf, -1.0],
@@ -239,10 +247,18 @@ class TestFixedPointInferences:
         result = getattr(self.tracker(data).infer, method)()
         transform = result.unpack('transformations')
 
-        assert isinstance(transform.inverse, ConfigurableSeriesTransformation)
+        assert isinstance(transform.inverse, MissingAwareTransformation)
+        assert isinstance(
+            transform.inverse.transformation,
+            ConfigurableSeriesTransformation,
+        )
         lattice_inverse = transform.inverse.resolve(fixed_point=True)
-        assert isinstance(lattice_inverse, SeriesTransformation)
-        assert isinstance(lattice_inverse.transformations[-1], Round)
+        assert isinstance(lattice_inverse, MissingAwareTransformation)
+        assert isinstance(lattice_inverse.transformation, SeriesTransformation)
+        assert isinstance(
+            lattice_inverse.transformation.transformations[-1],
+            Round,
+        )
         reconstructed = transform.inverse(result.unpack('data'))
         np.testing.assert_allclose(reconstructed, data)
         assert FixedPointColumn(2).check_decimals(reconstructed)
@@ -256,14 +272,29 @@ class TestFixedPointInferences:
         result = self.tracker(data).infer.clip(lb=-1.0, ub=1.0)
         transform = result.unpack('transformations')
 
-        assert transform.output_domain == FixedPointColumn(2, -1.0, 1.0)
-        assert isinstance(transform.inverse, ConfigurableSeriesTransformation)
+        assert transform.output_domain == FixedPointColumn(
+            2,
+            -1.0,
+            1.0,
+            nullable=True,
+        )
+        assert isinstance(transform.inverse, MissingAwareTransformation)
+        assert isinstance(
+            transform.inverse.transformation,
+            ConfigurableSeriesTransformation,
+        )
         inverse = transform.inverse.resolve(fixed_point=False)
         lattice_inverse = transform.inverse.resolve(fixed_point=True)
-        assert isinstance(inverse, Unclip)
-        assert isinstance(lattice_inverse, SeriesTransformation)
-        assert lattice_inverse.transformations[0] is inverse
-        assert isinstance(lattice_inverse.transformations[-1], Round)
+        assert isinstance(inverse.transformation, Unclip)
+        assert isinstance(lattice_inverse.transformation, SeriesTransformation)
+        assert isinstance(
+            lattice_inverse.transformation.transformations[0],
+            Unclip,
+        )
+        assert isinstance(
+            lattice_inverse.transformation.transformations[-1],
+            Round,
+        )
         reconstructed = transform.inverse(
             np.array([-1.0, 0.0, 1.0]),
             random_state=123,
@@ -274,14 +305,28 @@ class TestFixedPointInferences:
         result = self.tracker(data).infer.to_quantiles(num_quantiles=20)
         transform = result.unpack('transformations')
 
-        assert transform.output_domain == FloatingPointColumn(0.0, 1.0)
-        assert isinstance(transform.inverse, ConfigurableSeriesTransformation)
+        assert transform.output_domain == FloatingPointColumn(
+            0.0,
+            1.0,
+            nullable=True,
+        )
+        assert isinstance(transform.inverse, MissingAwareTransformation)
+        assert isinstance(
+            transform.inverse.transformation,
+            ConfigurableSeriesTransformation,
+        )
         inverse = transform.inverse.resolve(fixed_point=False)
         lattice_inverse = transform.inverse.resolve(fixed_point=True)
-        assert isinstance(inverse, GeneralizedPiecewiseAffine)
-        assert isinstance(lattice_inverse, SeriesTransformation)
-        assert lattice_inverse.transformations[0] is inverse
-        assert isinstance(lattice_inverse.transformations[-1], Round)
+        assert isinstance(inverse.transformation, GeneralizedPiecewiseAffine)
+        assert isinstance(lattice_inverse.transformation, SeriesTransformation)
+        assert isinstance(
+            lattice_inverse.transformation.transformations[0],
+            GeneralizedPiecewiseAffine,
+        )
+        assert isinstance(
+            lattice_inverse.transformation.transformations[-1],
+            Round,
+        )
         np.testing.assert_allclose(
             transform.inverse([0.0, 1.0]),
             [data.min(), data.max()],
@@ -297,14 +342,27 @@ class TestFixedPointInferences:
         result = tracker.infer.quantile_discretize(num_bins=5)
         transform = result.unpack('transformations')
 
-        assert transform.output_domain == IntegerColumn(0, 4)
-        assert isinstance(transform.inverse, ConfigurableSeriesTransformation)
+        assert isinstance(transform.output_domain, IntegerColumn)
+        assert (transform.output_domain.lb, transform.output_domain.ub) == (0, 4)
+        assert transform.output_domain.dtype == pd.Int64Dtype()
+        assert transform.output_domain.is_nullable
+        assert isinstance(transform.inverse, MissingAwareTransformation)
+        assert isinstance(
+            transform.inverse.transformation,
+            ConfigurableSeriesTransformation,
+        )
         inverse = transform.inverse.resolve(fixed_point=False)
         lattice_inverse = transform.inverse.resolve(fixed_point=True)
-        assert isinstance(inverse, ContinuousInverseDigitize)
-        assert isinstance(lattice_inverse, SeriesTransformation)
-        assert lattice_inverse.transformations[0] is inverse
-        assert isinstance(lattice_inverse.transformations[-1], Round)
+        assert isinstance(inverse.transformation, ContinuousInverseDigitize)
+        assert isinstance(lattice_inverse.transformation, SeriesTransformation)
+        assert isinstance(
+            lattice_inverse.transformation.transformations[0],
+            ContinuousInverseDigitize,
+        )
+        assert isinstance(
+            lattice_inverse.transformation.transformations[-1],
+            Round,
+        )
         reconstructed = transform.inverse(
             np.arange(5),
             random_state=123,
@@ -328,13 +386,21 @@ class TestQuantileTransform:
         """Output domain should be FloatingPointColumn(0., 1.)."""
         col = Tracker.from_series(truncexpon_data).assume.nonnegative().assume.le(5)
         result = col.infer.to_quantiles(num_quantiles=50)
-        assert result.unpack('domain') == FloatingPointColumn(0.0, 1.0)
+        assert result.unpack('domain') == FloatingPointColumn(
+            0.0,
+            1.0,
+            nullable=True,
+        )
 
     def test_from_explicit_data_kwarg(self, truncexpon_data):
         """infer.to_quantiles(data=...) should work on a bare domain."""
         col = Column.from_dtype(np.float64).assume.nonnegative().assume.le(5)
         result = col.infer.to_quantiles(data=truncexpon_data)
-        assert result.unpack('domain') == FloatingPointColumn(0.0, 1.0)
+        assert result.unpack('domain') == FloatingPointColumn(
+            0.0,
+            1.0,
+            nullable=True,
+        )
 
     def test_assume_bounds_sets_domain_bounds(self, truncexpon_data):
         """assume_bounds=True should tighten the input domain to [data.min(), data.max()]."""
@@ -390,7 +456,11 @@ class TestQuantileDiscretize:
         num_bins = 10
         tracker = Tracker.from_series(truncnorm_data).assume.ge(-1.0).assume.le(2.0)
         result = tracker.infer.quantile_discretize(num_bins=num_bins)
-        assert result.unpack('domain') == IntegerColumn(0, num_bins - 1)
+        output = result.unpack('domain')
+        assert isinstance(output, IntegerColumn)
+        assert (output.lb, output.ub) == (0, num_bins - 1)
+        assert output.dtype == pd.Int64Dtype()
+        assert output.is_nullable
 
     def test_basic_bounded_approx_uniform_counts(self, truncnorm_data):
         """Bin counts should be approximately equal for large data."""
@@ -629,8 +699,11 @@ def test_zero_digit_fixed_point_inference_preserves_float_representation():
     result = FloatingPointColumn(-2.7, 3.2).infer.fixed_point(data=values)
     assert result.unpack('domain') == FixedPointColumn(0, -2, 3)
     tracked = Tracker.from_series(values).infer.fixed_point()
-    assert tracked.unpack('domain') == FixedPointColumn(0)
+    assert tracked.unpack('domain') == FixedPointColumn(0, nullable=True)
     assert tracked.unpack('data').dtype.kind == 'f'
     converted = tracked.transform.to_int()
-    assert converted.unpack('domain') == IntegerColumn()
+    converted_domain = converted.unpack('domain')
+    assert isinstance(converted_domain, IntegerColumn)
+    assert converted_domain.dtype == pd.Int64Dtype()
+    assert converted_domain.is_nullable
     assert converted.unpack('data').dtype.kind == 'i'

@@ -54,7 +54,7 @@ class PushedForwardDistribution(OrderedDistribution):
 
     @property
     def domain(self):
-        return self.transformation.output_domain
+        return self.transformation.output_domain.observed
 
     @property
     def shape(self):
@@ -765,6 +765,16 @@ class AtomizingTransformation(Transformation):
 @register_transform(domain.FloatingPointColumn)
 class FloatingPointTransformations(ColumnTransformations):
 
+    def _inverse_projection(self, other_domain):
+        input_domain = self.domain.observed
+        assert isinstance(other_domain, domain.FloatingPointColumn)
+        assert np.allclose(
+            [input_domain.lb, input_domain.ub],
+            [other_domain.lb, other_domain.ub],
+            rtol=1e-12,
+            atol=1e-15,
+        )
+
     @T
     def digitize(
             domain: domain.Column,
@@ -989,11 +999,12 @@ class FloatingPointTransformations(ColumnTransformations):
 class FixedPointTransformations(FloatingPointTransformations):
 
     def _inverse_projection(self, other_domain):
-        if self.domain == other_domain:
+        input_domain = self.domain.observed
+        if input_domain == other_domain:
             return
         assert isinstance(other_domain, domain.FloatingPointColumn)
         return OptionalTransformationStep(
-            Round(other_domain, self.domain.decimals),
+            Round(other_domain, input_domain.decimals),
             option='fixed_point',
             default=True,
         )
@@ -1503,23 +1514,19 @@ class Round(AtomizingTransformation):
 
 @dataclass
 class DequantizeRound(Round):
-    original_domain: domain.Column = None
-
-    @property
-    def output_domain(self):
-        # Rounding half-cell endpoints can expand the original lattice bounds.
-        return self.original_domain
+    # This cannot be derived by rounding the expanded dequantized bounds.
+    output_domain: domain.Column = None
 
     def apply(self, x, random_state=None):
         y = super().apply(x, random_state)
-        if isinstance(self.original_domain, domain.IntegerColumn):
+        if isinstance(self.output_domain, domain.IntegerColumn):
             return y.astype(np.int64)
         return y
 
     @property
     def _pushforward_bins(self):
-        h = self.original_domain.precision
-        lb, ub = self.original_domain.lb, self.original_domain.ub
+        h = self.output_domain.precision
+        lb, ub = self.output_domain.lb, self.output_domain.ub
         count = int(np.rint((ub - lb) / h))
         midpoints = lb + (np.arange(count) + 0.5) * h
         return np.r_[self.input_domain.lb, midpoints, self.input_domain.ub]

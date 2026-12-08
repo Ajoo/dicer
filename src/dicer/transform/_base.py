@@ -72,10 +72,6 @@ class Transformation:
         """Resolve configuration options to a concrete transformation."""
         return self
 
-    @property
-    def output_domain(self) -> domain.Column:
-        raise NotImplementedError
-
     def with_inverse(self, inverse: Transformation):
         self.inverse = inverse
         inverse.inverse = self

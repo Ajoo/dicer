@@ -8,7 +8,6 @@ from dicer.tracking import (
     ObservedColumn,
     register_infer,
 )
-from dicer.transform.categorical import CategoryRateEncode, FrequencyEncode
 
 
 @register_infer(domain.GenericColumn)
@@ -49,7 +48,7 @@ class FiniteColumnInferences(ColumnInferences):
 
     @I
     def conditional_rates(
-        domain,
+        tracker,
         vals,
         *,
         outcome: ObservedColumn,
@@ -62,7 +61,7 @@ class FiniteColumnInferences(ColumnInferences):
         if not np.isfinite(smoothing) or smoothing < 0:
             raise ValueError('smoothing must be finite and nonnegative.')
 
-        input_domain = domain.unpack('domain')
+        input_domain = tracker.unpack('domain')
         vals = np.asarray(vals)
         outcome_vals = np.asarray(outcome.values)
         if vals.ndim != 1 or outcome_vals.ndim != 1:
@@ -73,7 +72,7 @@ class FiniteColumnInferences(ColumnInferences):
             raise ValueError('Primary and outcome observations must be aligned.')
         input_domain.validate(vals)
         outcome.domain.validate(outcome_vals)
-        if not getattr(outcome.domain, 'finite', False):
+        if not outcome.domain.finite:
             raise TypeError('conditional_rates outcome must have finite support.')
 
         input_indexes = np.asarray(input_domain.index(vals), dtype=np.intp)
@@ -115,8 +114,14 @@ class FiniteColumnInferences(ColumnInferences):
         labels = getattr(outcome.domain, 'values', None)
         if labels is None:
             labels = getattr(outcome.domain, 'categories', None)
-        return domain._apply_transform(
-            CategoryRateEncode(input_domain, rates, labels=labels)
+        output_domain = domain.SimplexColumn(
+            rates.shape[1],
+            dtype=rates.dtype,
+            labels=labels,
+        )
+        return tracker.transform.map(
+            rates,
+            output_domain,
         )
 
 
@@ -124,7 +129,7 @@ class FiniteColumnInferences(ColumnInferences):
 class UnorderedIntegerInferences(FiniteColumnInferences):
 
     @I
-    def frequency_encode(domain, vals):
+    def frequency_encode(tracker, vals):
         """Replace each code by its relative frequency in the fitting data."""
         vals = np.asarray(vals)
         if vals.ndim != 1:
@@ -135,13 +140,14 @@ class UnorderedIntegerInferences(FiniteColumnInferences):
             raise ValueError(
                 'Frequency-encoding inference requires non-empty data.'
             )
-        input_domain = domain.unpack('domain')
+        input_domain = tracker.unpack('domain')
         input_domain.validate(vals)
         indexes = np.asarray(input_domain.index(vals), dtype=np.intp)
         counts = np.bincount(indexes, minlength=input_domain.cardinality)
         frequencies = counts.astype(np.float64) / vals.size
-        return domain._apply_transform(
-            FrequencyEncode(input_domain, frequencies)
+        return tracker.transform.map(
+            frequencies,
+            domain.FiniteOrderedColumn(np.unique(frequencies)),
         )
 
     @I

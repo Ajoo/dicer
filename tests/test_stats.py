@@ -1,13 +1,17 @@
 import numpy as np
+import pandas as pd
 import pytest
 from scipy.stats import norm, truncnorm, poisson, uniform
 from scipy.integrate import quad
 
 from dicer import domain as d
+from dicer.missing import with_missing
 from dicer.stats import (
     FiniteOrderedSupportDistribution,
+    FiniteSupportDistribution,
     ScipyContinuous,
     ScipyInteger,
+    ScipyWrapped,
     as_distribution,
     Delta,
     ReflectedDistribution,
@@ -23,6 +27,42 @@ def test_finite_ordered_support_distribution_rvs():
     i = p.domain.index(x)
     f = np.bincount(i)
     np.testing.assert_allclose(f / x.size, p.probabilities, atol=0.05)
+
+
+def test_distribution_domains_are_observed_value_domains():
+    categorical = d.PandasCategoricalColumn(
+        pd.CategoricalDtype(['low', 'high'], ordered=True),
+    )
+    finite = FiniteOrderedSupportDistribution(categorical, [0.4, 0.6])
+    assert finite.domain == d.PandasCategoricalColumn(
+        categorical.dtype,
+        nullable=False,
+    )
+    assert not finite.domain.is_nullable
+
+    values = d.FiniteUnorderedColumn(['a', 'b'])
+    sentinel = FiniteSupportDistribution(
+        with_missing(values, 'N/A'),
+        [0.25, 0.75],
+    )
+    assert sentinel.domain == values
+    assert not sentinel.domain.is_nullable
+
+    continuous = Delta(
+        d.FloatingPointColumn(0.0, 1.0, nullable=True),
+        0.5,
+    )
+    assert continuous.domain == d.FloatingPointColumn(0.0, 1.0)
+    assert not continuous.domain.is_nullable
+    with pytest.raises(ValueError, match='Missing values are not allowed'):
+        Delta(d.FloatingPointColumn(nullable=True), np.nan)
+
+    scipy = ScipyWrapped(
+        norm(),
+        domain=d.FloatingPointColumn(-2.0, 2.0, nullable=True),
+    )
+    assert scipy.domain == d.FloatingPointColumn(-2.0, 2.0)
+    assert not scipy.domain.is_nullable
 
 
 def test_finite_ordered_support_distribution():
