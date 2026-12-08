@@ -88,7 +88,7 @@ def with_missing(value_domain, missing_value=_UNSET):
             raise ValueError(
                 'Pandas categorical columns have a native missing '
                 'representation. To treat a category as missing, use '
-                '.transform.as_missing_value(value).'
+                '.transform.to_native_missing(value).'
             )
         raise ValueError(
             'This column type already has a native missing representation '

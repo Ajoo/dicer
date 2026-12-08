@@ -10,7 +10,7 @@ from dicer import domain
 from dicer.stats import FiniteSupportDistribution, as_distribution
 from dicer.tracking import ColumnTransformations, T, register_transform
 from dicer.transform._base import Transformation
-from dicer.transform.missing import AsMissingValue
+from dicer.transform.missing import ToNativeMissing
 
 
 def _finite_probabilities(distribution, input_domain):
@@ -268,8 +268,8 @@ class UnorderedIntegerTransformations(FiniteUnorderedTransformations):
 class PandasCategoricalTransformations(FiniteTransformations):
 
     @T
-    def as_missing_value(input_domain, value):
-        return AsMissingValue(input_domain, value)
+    def to_native_missing(input_domain, value):
+        return ToNativeMissing(input_domain, value)
 
     @T
     def encode(input_domain):

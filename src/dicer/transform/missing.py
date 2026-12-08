@@ -214,7 +214,7 @@ class MissingIndicator(Transformation):
 
 
 @dataclass
-class AsMissingValue(Transformation):
+class ToNativeMissing(Transformation):
     """Map one pandas category to the dtype's native missing value."""
 
     value: object
@@ -224,7 +224,7 @@ class AsMissingValue(Transformation):
     def __post_init__(self):
         if not isinstance(self.input_domain, domain.PandasCategoricalColumn):
             raise TypeError(
-                'AsMissingValue requires a pandas categorical input domain.'
+                'ToNativeMissing requires a pandas categorical input domain.'
             )
         try:
             index = self.input_domain.index(self.value)

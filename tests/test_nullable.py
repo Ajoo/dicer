@@ -7,10 +7,10 @@ from dicer import domain as d
 from dicer.missing import propagate_missing, with_missing
 from dicer.tracking import ColumnTracker
 from dicer.transform.missing import (
-    AsMissingValue,
     FillMissing,
     MissingAwareTransformation,
     MissingIndicator,
+    ToNativeMissing,
 )
 
 
@@ -472,12 +472,12 @@ def test_categorical_value_can_be_transformed_to_native_missing():
     ))
     fit = (
         ColumnTracker.from_series(values)
-        .transform.as_missing_value('N/A')
+        .transform.to_native_missing('N/A')
         .finish()
     )
 
     assert isinstance(fit.transformation, MissingAwareTransformation)
-    assert isinstance(fit.transformation.transformation, AsMissingValue)
+    assert isinstance(fit.transformation.transformation, ToNativeMissing)
     assert isinstance(
         fit.transformation.output_domain,
         d.PandasCategoricalColumn,

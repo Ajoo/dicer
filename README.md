@@ -255,7 +255,7 @@ convert it to pandas' native missing representation and remove it from the
 category set:
 
 ```python
-tracker = tracker.transform["status"].as_missing_value("N/A")
+tracker = tracker.transform["status"].to_native_missing("N/A")
 ```
 
 This is a transformation rather than an assumption because it changes both
