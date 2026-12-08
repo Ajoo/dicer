@@ -288,7 +288,7 @@ def test_conditional_rates_uses_observed_auxiliary_domain():
     group_dtype = pd.CategoricalDtype(['a', 'b'])
     train = pd.DataFrame({
         'group': pd.Categorical(['a', 'a', 'b', 'b'], dtype=group_dtype),
-        'outcome': ['u', 'N/A', 'v', 'u'],
+        'outcome': pd.Series(['u', 'N/A', 'v', 'u'], dtype=object),
     })
 
     fit = (

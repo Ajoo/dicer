@@ -826,6 +826,8 @@ class UnorderedIntegerColumn(FiniteUnorderedColumn):
         values = np.asarray(x)
         missing = pd.isna(values)
         safe_values = np.where(missing, 0, values)
+        if safe_values.dtype == object:
+            safe_values = safe_values.astype(np.float64)
         with np.errstate(invalid='ignore'):
             valid = (
                 ~missing

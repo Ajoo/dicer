@@ -201,6 +201,15 @@ def test_unordered_categorical_workflow_can_promote_codes_as_ordered():
     )
 
 
+def test_unordered_integer_index_accepts_numeric_object_arrays():
+    column = d.UnorderedIntegerColumn(3)
+
+    np.testing.assert_array_equal(
+        column.index(np.asarray([2, 0, 1], dtype=object)),
+        [2, 0, 1],
+    )
+
+
 def test_frame_categorical_encode_permute_as_ordered_replays_full_pipeline():
     dtype = pd.CategoricalDtype(['low', 'high'], ordered=False)
     train = pd.DataFrame({
