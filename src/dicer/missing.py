@@ -164,26 +164,3 @@ def propagate_missing(input_domain, output_domain):
     return with_missing(output_domain, input_domain.missing_value)
 
 
-def replace_missing(value_domain, values, fill_value):
-    if isinstance(value_domain.dtype, ExtensionDtype):
-        return pd.array(values, dtype=value_domain.dtype).fillna(fill_value)
-
-    result = np.array(values, copy=True)
-    result[value_domain.missing_mask(result)] = fill_value
-    return result
-
-
-def infer_missing(value_domain, values):
-    if value_domain.is_nullable:
-        candidate = value_domain
-    else:
-        if native_missing_value(value_domain) is _UNSET:
-            raise TypeError(
-                f'{type(value_domain).__name__} has no intrinsic missing '
-                'value to infer.'
-            )
-        candidate = with_missing(value_domain)
-
-    if np.any(candidate.missing_mask(values)):
-        return candidate
-    return candidate.observed

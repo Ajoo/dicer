@@ -11,7 +11,7 @@ import numpy as np
 from dicer import domain as d
 from dicer.domain import Column, Frame
 from dicer.missing import (
-    infer_missing,
+    native_missing_value,
     with_missing,
     _UNSET as _MISSING_VALUE_UNSET
 )
@@ -116,7 +116,21 @@ class ColumnInferences(Descriptor):
     def missing(self, data=None):
         """Infer whether a native or declared missing value occurs in data."""
         data = self._get_raw_data(data)
-        inferred = infer_missing(self.domain, data)
+        if self.domain.is_nullable:
+            candidate = self.domain
+        else:
+            if native_missing_value(self.domain) is _MISSING_VALUE_UNSET:
+                raise TypeError(
+                    f'{type(self.domain).__name__} has no intrinsic missing '
+                    'value to infer.'
+                )
+            candidate = with_missing(self.domain)
+
+        inferred = (
+            candidate
+            if np.any(candidate.missing_mask(data))
+            else candidate.observed
+        )
         return self._finalize_assume(inferred)
 
     def impute(self, strategy='mode', *, data=None):

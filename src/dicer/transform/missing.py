@@ -11,11 +11,19 @@ from dicer import domain
 from dicer.missing import (
     native_missing_value,
     propagate_missing,
-    replace_missing,
     with_missing,
     _UNSET,
 )
 from dicer.transform._base import Transformation
+
+
+def replace_missing(value_domain, values, fill_value):
+    if isinstance(value_domain.dtype, ExtensionDtype):
+        return pd.array(values, dtype=value_domain.dtype).fillna(fill_value)
+
+    result = np.array(values, copy=True)
+    result[value_domain.missing_mask(result)] = fill_value
+    return result
 
 
 @dataclass
