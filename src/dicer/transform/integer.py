@@ -415,10 +415,9 @@ class IntegerTransformations(ColumnTransformations):
 
     @T
     def digitize(
-        input_domain, cuts, left_tail=None, right_tail=None,
-        num_left_tail_bins=1, num_right_tail_bins=1,
-        *, middle_distribution=None, piece_bins=None, piece_distributions=None,
+        input_domain, cuts, piece_bins=None, piece_distributions=None,
     ):
+        """Discretize with explicit reconstruction pieces, or one uniform piece."""
         cuts = np.asarray(cuts)
         if cuts.ndim != 1:
             raise ValueError('Integer digitization cuts must be one-dimensional.')
@@ -438,22 +437,9 @@ class IntegerTransformations(ColumnTransformations):
         forward = IntegerDigitize(input_domain, bins)
         num_bins = bins.size - 1
         if piece_bins is None and piece_distributions is None:
-            left = num_left_tail_bins if left_tail is not None else 0
-            right = num_bins - num_right_tail_bins if right_tail is not None else num_bins
-            if not 0 <= left <= right <= num_bins:
-                raise ValueError('Tail pieces must not overlap or exceed the number of bins.')
-            piece_bins, piece_distributions = [0], []
-            for start, stop, base in (
-                (0, left, left_tail), (left, right, middle_distribution),
-                (right, num_bins, right_tail),
-            ):
-                if start < stop:
-                    piece_bins.append(stop)
-                    piece_distributions.append(base)
+            piece_bins, piece_distributions = [0, num_bins], [None]
         elif piece_bins is None or piece_distributions is None:
             raise ValueError('Supply both piece_bins and piece_distributions.')
-        elif left_tail is not None or right_tail is not None or middle_distribution is not None:
-            raise ValueError('Use either explicit pieces or tail/middle arguments.')
         inverse = DiscreteInverseDigitize(
             forward.output_domain,
             bins,

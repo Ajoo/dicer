@@ -239,7 +239,7 @@ def test_integer_digitize_uses_discrete_tail_for_unbounded_fiber():
     input_domain = d.IntegerColumn(-np.inf, 5)
     _, transformation = input_domain.transform.digitize(
         [0, 3],
-        left_tail=left_tail,
+        piece_bins=[0, 1, 3], piece_distributions=[left_tail, None],
     ).unpack()
 
     codes = np.repeat(np.arange(3), 200)
@@ -270,7 +270,7 @@ def test_integer_digitize_rejects_invalid_tail_distribution():
     with pytest.raises(ValueError, match='ordered integer support'):
         d.IntegerColumn(-np.inf, 5).transform.digitize(
             [0],
-            left_tail=norm(-2, 0.5),
+            piece_bins=[0, 1, 2], piece_distributions=[norm(-2, 0.5), None],
         )
 
     crossing_tail = FiniteOrderedSupportDistribution(
@@ -279,7 +279,7 @@ def test_integer_digitize_rejects_invalid_tail_distribution():
     )
     # A piece base may cross bin boundaries: each fiber conditions it.
     _, transformation = d.IntegerColumn(-np.inf, 5).transform.digitize(
-        [0], left_tail=crossing_tail,
+        [0], piece_bins=[0, 1, 2], piece_distributions=[crossing_tail, None],
     ).unpack()
     np.testing.assert_array_equal(
         transformation.inverse(np.zeros(50, dtype=int), random_state=0), -1,
