@@ -2,8 +2,9 @@ import numpy as np
 import pytest
 from scipy.stats import norm, uniform
 
-from dicer.domain import FloatingPointColumn, FixedPointColumn, IntegerColumn
-from dicer.transform.continuous import AddNoise, Round
+from dicer.domain import FloatingPointColumn, FixedPointColumn, IntegerColumn, FiniteOrderedColumn
+from dicer.stats import Delta, FiniteOrderedSupportDistribution
+from dicer.transform.continuous import AddNoise, Digitize, FinitePrecisionDigitize, Round
 
 
 def test_affine():
@@ -129,6 +130,86 @@ def test_digitize():
     x = np.array([0.5, 3.0, 6.5, 9.9])
     expected = np.digitize(x, bins)
     np.testing.assert_array_equal(transform(x), expected)
+
+
+def test_digitize_assigns_duplicated_edges_to_zero_width_bins():
+    domain = FloatingPointColumn(0.0, 10.0)
+    edges = np.array([0.0, 0.0, 2.7, 5.0, 5.0, 9.0, 10.0])
+    transform = Digitize(domain, edges)
+
+    values = np.array([0.0, 1e-9, 2.6, 2.7, 4.9, 5.0, 5.1, 9.0, 10.0])
+    np.testing.assert_array_equal(
+        transform(values),
+        [0, 1, 1, 2, 2, 3, 4, 5, 5],
+    )
+
+    upper_atom = Digitize(
+        FloatingPointColumn(0.0, 7.0),
+        np.array([0.0, 3.0, 7.0, 7.0]),
+    )
+    assert upper_atom(7.0) == 2
+
+
+def test_digitize_rejects_an_edge_repeated_more_than_twice():
+    with pytest.raises(ValueError, match='at most twice'):
+        FloatingPointColumn(0.0, 1.0).transform.digitize(
+            np.array([0.0, 0.0, 0.5]),
+        )
+
+
+@pytest.mark.parametrize('digits', [1, 0, -1])
+def test_finite_precision_digitize_caches_integer_cuts(digits):
+    h = 10. ** -digits
+    domain = FixedPointColumn(digits, 0., 10 * h)
+    cuts = np.array([2.1, 2.2, 2.3, 3., 3., 7.]) * h
+    _, transform = domain.transform.digitize(cuts).unpack()
+
+    assert isinstance(transform, FinitePrecisionDigitize)
+    assert np.issubdtype(transform._cut_indices.dtype, np.integer)
+    np.testing.assert_array_equal(transform._cut_indices, [3, 3, 3, 3, 4, 7])
+    values = np.array([[-5., 0., 1., 2.], [3., 4., 7., 15.]]) * h
+    np.testing.assert_array_equal(transform(values), [[0, 0, 0, 0], [4, 5, 6, 6]])
+    assert transform(3 * h) == 4
+    # Reconstruction retains the original geometry, including empty bins.
+    np.testing.assert_array_equal(
+        transform.inverse.resolve(fixed_point=False).bins, np.r_[0., cuts, 10 * h],
+    )
+
+
+def test_finite_precision_digitize_uses_lattice_equality_for_boundary_and_interior_atoms():
+    domain = FixedPointColumn(1, .3, 1.)
+    _, transform = domain.transform.digitize(
+        np.array([.3, .7, .7]),
+    ).unpack()
+
+    np.testing.assert_array_equal(
+        transform([0., .3, np.nextafter(.3, 1.), .4, .7, np.nextafter(.7, 1.), .8, 1.]),
+        [0, 0, 0, 1, 2, 2, 3, 3],
+    )
+
+
+def test_digitize_rejects_delta_reconstruction_in_nonzero_width_bin():
+    domain = FloatingPointColumn(0., 1.)
+    with pytest.raises(ValueError, match='zero-width bin'):
+        domain.transform.digitize(
+            np.array([.3]), piece_bins=[0, 1, 2],
+            piece_distributions=[Delta(domain, .3), None],
+        )
+
+
+def test_finite_precision_digitize_pushforward_matches_lattice_assignment():
+    domain = FixedPointColumn(1)
+    transform = FinitePrecisionDigitize(
+        domain, np.array([-np.inf, .21, .22, .23, .3, .3, .7, np.inf]),
+    )
+    values = np.sort(np.r_[np.arange(-2, 13) / 10, np.nextafter(.3, 1.)])
+    probabilities = np.arange(1, values.size + 1, dtype=float)
+    probabilities /= probabilities.sum()
+    source = FiniteOrderedSupportDistribution(FiniteOrderedColumn(values), probabilities)
+    expected = np.bincount(transform(values), weights=probabilities, minlength=7)
+
+    np.testing.assert_allclose(transform.pushforward_distribution(source).probabilities, expected)
+    np.testing.assert_array_equal(transform([-np.inf, np.inf]), [0, 6])
 
 
 def test_round():

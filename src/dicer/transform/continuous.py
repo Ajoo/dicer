@@ -52,22 +52,18 @@ def _validate_digitize_edges(edges):
         raise ValueError('Digitization edges must be nondecreasing.')
     if np.any(~np.isfinite(edges[1:-1])):
         raise ValueError('Interior digitization edges must be finite.')
-    _, counts = np.unique(edges, return_counts=True)
-    if np.any(counts > 2):
+    if np.any(edges[2:] == edges[:-2]):
         raise ValueError('A digitization edge may appear at most twice.')
     return edges
 
 
-def _digitize_edges(values, edges, first_bin_right_closed=False):
+def _digitize_edges(values, edges):
     """Locate values, assigning a duplicated edge to its zero-width bin."""
     values = np.asarray(values)
     left = np.searchsorted(edges, values, side='left')
     right = np.searchsorted(edges, values, side='right')
     codes = (left + right + 1) // 2 - 1
-    codes = np.clip(codes, 0, edges.size - 2)
-    if first_bin_right_closed and edges.size > 2:
-        codes = np.where(values <= edges[1], 0, codes)
-    return codes
+    return np.clip(codes, 0, edges.size - 2)
 
 
 ## MAPPED DISTRIBUTIONS
@@ -841,14 +837,14 @@ class FloatingPointTransformations(ColumnTransformations):
         elif piece_bins is None or piece_distributions is None:
             raise ValueError('Supply both piece_bins and piece_distributions.')
 
+        digitize = FinitePrecisionDigitize if hasattr(domain, 'precision') else Digitize
+        t = digitize(domain, bins)
         t_inv = ContinuousInverseDigitize(
-            d.IntegerColumn(0, num_bins - 1),
+            t.output_domain,
             bins,
             piece_bins=piece_bins,
             piece_distributions=piece_distributions,
             )
-        digitize = FinitePrecisionDigitize if hasattr(domain, 'precision') else Digitize
-        t = digitize(domain, bins, bool(t_inv.first_bin_right_closed))
         return t, t_inv
 
     @T
@@ -1313,7 +1309,6 @@ class InvertibleMap(InvertibleTransformation):
 @dataclass
 class Digitize(AtomizingTransformation):
     bins: np.ndarray
-    first_bin_right_closed: bool = False
 
     def __post_init__(self):
         self.bins = _validate_digitize_edges(self.bins)
@@ -1321,7 +1316,7 @@ class Digitize(AtomizingTransformation):
             raise ValueError('Digitization edges must start and end at the domain bounds.')
 
     def apply(self, x, random_state=None):
-        return _digitize_edges(x, self.bins, self.first_bin_right_closed)
+        return _digitize_edges(x, self.bins)
 
     @property
     def output_domain(self):
@@ -1345,12 +1340,8 @@ class FinitePrecisionDigitize(Digitize):
         super().__post_init__()
         self._precision = self.input_domain.precision
         boundaries = self.bins[1:-1]
-        goes_right = _digitize_edges(
-            boundaries, self.bins, self.first_bin_right_closed,
-        ) == np.arange(1, self.bins.size - 1)
-        atomic = (boundaries == self.bins[:-2]) | (boundaries == self.bins[2:])
-        if self.first_bin_right_closed and atomic.size:
-            atomic[0] = True
+        goes_left = boundaries == self.bins[:-2]
+        atomic = goes_left | (boundaries == self.bins[2:])
 
         scaled = boundaries / self._precision
         # Atoms use lattice equality. Other cuts advance to the next lattice
@@ -1360,7 +1351,7 @@ class FinitePrecisionDigitize(Digitize):
         )
         # Each cut stores the first index assigned to the following bin.
         # Equal cuts simply skip bins containing no lattice points.
-        self._cut_indices = indices.astype(np.int64) + ~goes_right
+        self._cut_indices = indices.astype(np.int64) + goes_left
 
     def apply(self, x, random_state=None):
         indices = np.rint(np.asarray(x) / self._precision)
@@ -1754,7 +1745,7 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
 
         self.input_domain = input_domain
         self.bins = bins
-        self._atom_values = np.where(np.diff(bins) == 0, bins[:-1], np.nan)
+        self._atomic_bins = bins[:-1] == bins[1:]
         self.piece_bins = np.asarray(piece_bins)
         self.piece_distributions = list(piece_distributions)
         num_bins = bins.size - 1
@@ -1775,17 +1766,11 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
         for start, stop, distribution in zip(
             self.piece_bins[:-1], self.piece_bins[1:], self.piece_distributions,
         ):
-            if isinstance(distribution, Delta):
-                if stop != start + 1 or distribution.shape:
-                    raise ValueError('A delta reconstruction piece must cover one bin.')
-                point = float(distribution.value)
-                if not bins[start] <= point <= bins[stop]:
-                    raise ValueError('A delta reconstruction must lie inside its bin.')
-                self._atom_values[start] = point
-        self._atomic_bins = ~np.isnan(self._atom_values)
-        self.first_bin_right_closed = (
-            self._atomic_bins[0] and self._atom_values[0] == bins[1]
-        )
+            if isinstance(distribution, Delta) and (
+                stop != start + 1 or distribution.shape
+                or not self._atomic_bins[start] or distribution.value != bins[start]
+            ):
+                raise ValueError('A delta reconstruction piece must match one zero-width bin.')
         self._bin_moments = {}
 
         self._compute_cumulative_bins()
@@ -1797,9 +1782,7 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
     def reconstruction_support(self):
         endpoints = [self.bins[0], self.bins[-1]]
         for side, code in ((0, 0), (1, self.bins.size - 2)):
-            if self._atomic_bins[code]:
-                endpoints[side] = self._atom_values[code]
-            else:
+            if not self._atomic_bins[code]:
                 distribution = self.piece_distributions[0 if side == 0 else -1]
                 if distribution is not None:
                     endpoint = distribution.support()[side]
@@ -1816,7 +1799,7 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
             start = self.piece_bins[i]
             stop = self.piece_bins[i+1] + 1
 
-            if distr is None or isinstance(distr, Delta):
+            if distr is None:
                 self.cumulative_bins.append(None)
             else:
                 self.cumulative_bins.append(distr.cdf(self.bins[start:stop]))
@@ -1834,7 +1817,7 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
 
         y = np.empty(x.shape, dtype=self.output_domain.dtype)
         atomic = self._atomic_bins[x]
-        y[atomic] = self._atom_values[x[atomic]]
+        y[atomic] = self.bins[x[atomic]]
         for i, distr in enumerate(self.piece_distributions):
             mask = (piece_indexes == i) & ~atomic
             if not np.any(mask):
@@ -1858,7 +1841,7 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
         y = np.broadcast_to(np.asarray(y), np.broadcast_shapes(np.shape(y), px.shape))
         is_scalar = np.ndim(y) == 0
         y = np.atleast_1d(y)
-        x = _digitize_edges(y, self.bins, self.first_bin_right_closed)
+        x = _digitize_edges(y, self.bins)
         piece_indexes = np.digitize(x, self.piece_bins[1:-1])
         atomic = self._atomic_bins[x]
 
@@ -1889,8 +1872,8 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
         y = np.broadcast_to(np.asarray(y), np.broadcast_shapes(np.shape(y), px.shape))
         is_scalar = np.ndim(y) == 0
         y = np.atleast_1d(y)
-        x = _digitize_edges(y, self.bins, self.first_bin_right_closed)
-        at_atom = self._atomic_bins[x] & (y == self._atom_values[x])
+        x = _digitize_edges(y, self.bins)
+        at_atom = self._atomic_bins[x] & (y == self.bins[x])
         valid = (y >= self.bins[0]) & (y <= self.bins[-1])
         p = np.where(at_atom & valid, px.pmf(x), 0.0)
         p = np.where(np.isnan(y), np.nan, p)
@@ -1900,13 +1883,13 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
         y = np.broadcast_to(np.asarray(y), np.broadcast_shapes(np.shape(y), px.shape))
         is_scalar = np.ndim(y) == 0
         y = np.atleast_1d(y)
-        x = _digitize_edges(y, self.bins, self.first_bin_right_closed)
+        x = _digitize_edges(y, self.bins)
         piece_indexes = np.digitize(x, self.piece_bins[1:-1])
         atomic = self._atomic_bins[x]
 
         p = px.pmf(x)
         P = px.cdf(x) - p
-        P = P + np.where(atomic & (y >= self._atom_values[x]), p, 0.0)
+        P = P + np.where(atomic & (y >= self.bins[x]), p, 0.0)
         for i, distr in enumerate(self.piece_distributions):
             mask = (piece_indexes == i) & ~atomic
             if not np.any(mask):
@@ -1946,7 +1929,6 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
             dq = (q_eval - q0) / (q1 - q0)
 
         y, y1 = self.bins[x], self.bins[x+1]
-        y = np.where(atomic, self._atom_values[x], y)
         dy = y1 - y
         for i, distr in enumerate(self.piece_distributions):
             mask = (piece_indexes == i) & ~atomic
@@ -1987,7 +1969,7 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
             b = self.bins[start_bin:stop_bin+1]
             for i, (lb, ub) in enumerate(zip(b[:-1], b[1:])):
                 if self._atomic_bins[start_bin+i]:
-                    m[start_bin+i] = self._atom_values[start_bin+i] ** order
+                    m[start_bin+i] = lb ** order
                 elif distribution is None:
                     p = order + 1
                     m[start_bin+i] = (ub ** p - lb ** p) / (p * (ub - lb))
@@ -2013,7 +1995,7 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
             b = self.bins[start_bin:stop_bin+1]
             for i, (lb, ub) in enumerate(zip(b[:-1], b[1:])):
                 if self._atomic_bins[start_bin+i]:
-                    efunc[start_bin+i] = func(self._atom_values[start_bin+i])
+                    efunc[start_bin+i] = func(lb)
                 elif distribution is None:
                     efunc[start_bin+i] = quad(func, lb, ub)[0] / (ub - lb)
                 else:
