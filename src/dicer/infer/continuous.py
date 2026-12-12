@@ -4,7 +4,7 @@ from scipy.stats import genpareto, truncnorm, uniform
 
 from dicer import domain
 from dicer.stats import (
-    Delta, ReflectedDistribution, ScipyContinuous,
+    ReflectedDistribution, ScipyContinuous,
     TruncatedContinuousDistribution, as_distribution,
 )
 from dicer.transform.continuous import Digitize, FinitePrecisionDigitize
@@ -273,7 +273,7 @@ class FloatingPointInferences(ColumnInferences):
         left_tail='auto', right_tail='auto',
         min_prob_left_tail=None, min_prob_right_tail=None,
         *,
-        left_bound='infer', right_bound='infer',
+        left_bound='assume', right_bound='assume',
         interior_atoms=False,
         min_boundary_atom_prob=None, min_interior_atom_prob=None,
         min_atom_ratio=5.0,
@@ -295,11 +295,10 @@ class FloatingPointInferences(ColumnInferences):
             Minimum fraction of all observations in the tail region, including
             atoms. Defaults to 0.05 for parametric modes and zero otherwise.
             A zero fraction selects the outermost occupied bin.
-        left_bound, right_bound : {'infer', 'assume', 'keep'}, optional
-            'infer' fits reconstruction support inside the declared bounds
-            without changing the domain. 'assume' additionally declares finite
-            fitted endpoints. 'keep' requires the declared endpoints exactly;
-            incompatible explicit tail modes raise.
+        left_bound, right_bound : {'assume', 'keep'}, optional
+            'assume' declares finite fitted endpoints as domain bounds.
+            'keep' requires the declared endpoints exactly; incompatible
+            explicit tail modes raise. Defaults to 'assume'.
         interior_atoms : bool or array-like, optional
             Detect interior spikes when True, or use explicit interior values.
             Observed extremes are controlled by the tail modes.
@@ -339,6 +338,8 @@ class FloatingPointInferences(ColumnInferences):
             counts[[0, -1]] >= min_boundary_atom_prob * vals.size
         )
         extremes = [vals.min(), vals.max()]
+        if precision is not None:
+            extremes = np.round(extremes, observed.decimals)
         modes = [left_tail, right_tail]
         bounds = [left_bound, right_bound]
         probabilities = [min_prob_left_tail, min_prob_right_tail]
@@ -348,8 +349,8 @@ class FloatingPointInferences(ColumnInferences):
             'clipped_normal', 'clipped_genpareto',
         )
         for side in (0, 1):
-            if bounds[side] not in ('infer', 'assume', 'keep'):
-                raise ValueError("Bound modes must be 'infer', 'assume', or 'keep'.")
+            if bounds[side] not in ('assume', 'keep'):
+                raise ValueError("Bound modes must be 'assume' or 'keep'.")
             mode = modes[side]
             if mode is not None:
                 if not isinstance(mode, str) or mode.lower() not in allowed:
@@ -412,24 +413,17 @@ class FloatingPointInferences(ColumnInferences):
             extremes[side] if clipped[side] else declared[side] for side in (0, 1)
         ]
 
-        # A constant recorded variable needs one delta, even on a wider domain.
-        if all(clipped) and unique_keys.size == 1:
-            for side in (0, 1):
-                if bounds[side] == 'assume':
-                    domain = domain.assume.ge(extremes[0]) if side == 0 else domain.assume.le(extremes[1])
-            point = Delta(observed, extremes[0])
-            return domain.transform.digitize(
-                np.array([], dtype=float), piece_bins=[0, 1], piece_distributions=[point],
-            )
-
         mandatory = np.sort(np.r_[
             np.unique(np.r_[model_bounds[0], atom_values, model_bounds[1]]), atom_values,
         ])
         edges = _quantile_edges(continuous_vals, mandatory, num_bins)
-        edges[0], edges[-1] = declared
         digitize = Digitize if precision is None else FinitePrecisionDigitize
-        binning = digitize(observed, edges, first_bin_right_closed=clipped[0])
-        left_stop, right_start = _tail_split(binning, vals, probabilities)
+        binning = digitize(observed.with_new_bounds(*model_bounds), edges)
+        # A constant clipped variable has one atomic bin and no tail regions.
+        left_stop, right_start = (
+            (0, 1) if all(clipped) and unique_keys.size == 1
+            else _tail_split(binning, vals, probabilities)
+        )
 
         fitted = [None, None]
         for side in (0, 1):
@@ -438,7 +432,7 @@ class FloatingPointInferences(ColumnInferences):
                 continue
             start = int(clipped[0]) if side == 0 else right_start
             stop = left_stop if side == 0 else edges.size - 1 - int(clipped[1])
-            if start == stop:
+            if start >= stop:
                 continue
             threshold = edges[stop] if side == 0 else edges[start]
             samples = continuous_vals[
@@ -459,22 +453,22 @@ class FloatingPointInferences(ColumnInferences):
 
         for side in (0, 1):
             if bounds[side] == 'assume' and np.isfinite(model_bounds[side]):
+                endpoint = model_bounds[side]
+                if precision is not None:
+                    # Preserve an exact lattice endpoint through the assumption's
+                    # inward rounding, despite decimal multiplication error.
+                    endpoint = np.nextafter(endpoint, -np.inf if side == 0 else np.inf)
                 domain = (
-                    domain.assume.ge(model_bounds[side]) if side == 0
-                    else domain.assume.le(model_bounds[side])
+                    domain.assume.ge(endpoint) if side == 0
+                    else domain.assume.le(endpoint)
                 )
 
         num_intervals = edges.size - 1
-        pieces = []
-        if clipped[0]:
-            pieces.append((0, 1, Delta(observed, extremes[0])))
-        pieces.extend([
-            (int(clipped[0]), left_stop, fitted[0]),
+        pieces = [
+            (0, left_stop, fitted[0]),
             (left_stop, right_start, None),
-            (right_start, num_intervals - int(clipped[1]), fitted[1]),
-        ])
-        if clipped[1]:
-            pieces.append((num_intervals - 1, num_intervals, Delta(observed, extremes[1])))
+            (right_start, num_intervals, fitted[1]),
+        ]
         piece_bins, distributions = [0], []
         for start, stop, distribution in pieces:
             if start < stop:
@@ -710,7 +704,7 @@ def _fit_quantile_tail(values, threshold, family, upper, keep):
         return as_distribution(infer_genpareto_tail(values, threshold, force_unbounded=keep))
 
     # Condition the GPD likelihood on the recorded interval. In keep mode the
-    # base law must reach the declared endpoint; infer may learn a tighter one.
+    # base law must reach the declared endpoint; assume may learn a tighter one.
     shape, _, scale = genpareto.fit(values, floc=threshold)
 
     def nll(params):

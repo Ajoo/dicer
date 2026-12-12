@@ -1329,8 +1329,8 @@ def test_inverse_digitize_reconstructs_zero_width_bins_as_atoms():
     assert np.mean(samples == 0.0) == pytest.approx(0.3, abs=0.015)
 
 
-def test_delta_tail_pieces_cover_wide_bins_and_batched_marginals():
-    input_domain = d.FloatingPointColumn()
+def test_endpoint_atoms_and_batched_marginals():
+    input_domain = d.FloatingPointColumn(0., 6.)
     _, digitize = input_domain.transform.digitize(
         np.array([0., 2., 4., 6.]),
         piece_bins=[0, 1, 4, 5],

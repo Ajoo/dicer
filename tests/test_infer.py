@@ -7,7 +7,7 @@ from scipy.stats import truncnorm, truncexpon
 
 from dicer import Column
 from dicer.domain import FixedPointColumn, FloatingPointColumn, IntegerColumn
-from dicer.stats import Delta, FiniteOrderedSupportDistribution, ReflectedDistribution
+from dicer.stats import FiniteOrderedSupportDistribution, ReflectedDistribution
 from dicer.transform._base import (
     ConfigurableSeriesTransformation,
     SeriesTransformation,
@@ -515,7 +515,7 @@ class TestQuantileDiscretize:
         assert np.count_nonzero(transform(values) < left_stop) == 3
         assert np.count_nonzero(transform(values) >= right_start) == 3
 
-    @pytest.mark.parametrize('bound', ['infer', 'assume', 'keep'])
+    @pytest.mark.parametrize('bound', ['assume', 'keep'])
     def test_uniform_support_and_domain_policies(self, bound):
         values = np.linspace(-2., 2., 400)
         transform = (
@@ -532,49 +532,43 @@ class TestQuantileDiscretize:
         np.testing.assert_array_equal(reconstructed.cdf([-11., 11.]), [0., 1.])
 
     @pytest.mark.parametrize('reflect', [False, True])
-    def test_clipped_infer_and_assume_use_same_codes_and_reconstruction(self, reflect):
+    @pytest.mark.parametrize('bound', ['assume', 'keep'])
+    def test_clipped_atoms_use_zero_width_endpoint_bins(self, reflect, bound):
         values = np.r_[np.zeros(100), np.linspace(.1, 10., 100)]
         if reflect:
             values = -values
-        transforms = []
-        for bound in ('infer', 'assume'):
-            transform = (
-                FloatingPointColumn().infer.quantile_discretize(
-                    16, left_tail='uniform' if reflect else 'clipped',
-                    right_tail='clipped' if reflect else 'uniform',
-                    left_bound=bound, right_bound=bound, data=values,
-                ).finish().transformation
-            )
-            transforms.append(transform)
-            atom_code = transform.output_domain.ub if reflect else 0
-            piece = transform.inverse.piece_distributions[-1 if reflect else 0]
-            assert isinstance(piece, Delta)
-            assert transform.output_domain.cardinality == 16
-            assert np.count_nonzero(transform(values) == atom_code) == 100
-            marginal, reconstructed = reconstructed_marginal(transform, values)
-            assert reconstructed.pmf(0.) == pytest.approx(.5)
-            assert reconstructed.pdf(0.) == 0.
-            query = np.array([-11., -1., 0., 1., 11.])
-            assert np.all(np.isfinite(reconstructed.cdf(query)))
-            np.testing.assert_allclose(
-                transform.pushforward_distribution(reconstructed).probabilities,
-                marginal.probabilities, atol=1e-12,
-            )
-            assert reconstructed.mean() == pytest.approx(reconstructed.expect(lambda x: x))
-            samples = reconstructed.rvs(size=10_000, random_state=0)
-            assert np.mean(samples == 0.) == pytest.approx(.5, abs=.02)
-            assert np.all(samples <= 0.) if reflect else np.all(samples >= 0.)
-            np.testing.assert_array_equal(
-                reconstructed.ppf(np.array([.6, .9]) if reflect else np.array([.1, .4])),
-                [0., 0.],
-            )
-        np.testing.assert_array_equal(transforms[0](values), transforms[1](values))
-        assert transforms[0].input_domain == FloatingPointColumn()
-        assert transforms[1].input_domain == FloatingPointColumn(-10, 0) if reflect else transforms[1].input_domain == FloatingPointColumn(0, 10)
+        expected_domain = FloatingPointColumn(values.min(), values.max())
+        declared = expected_domain if bound == 'keep' else FloatingPointColumn()
+        transform = declared.infer.quantile_discretize(
+            16, left_tail='uniform' if reflect else 'clipped',
+            right_tail='clipped' if reflect else 'uniform',
+            left_bound=bound, right_bound=bound, data=values,
+        ).finish().transformation
+        atom_code = transform.output_domain.ub if reflect else 0
+        assert transform.input_domain == expected_domain
+        np.testing.assert_array_equal(transform.bins[atom_code:atom_code + 2], [0., 0.])
+        assert transform.output_domain.cardinality == 16
+        assert np.count_nonzero(transform(values) == atom_code) == 100
+        marginal, reconstructed = reconstructed_marginal(transform, values)
+        assert reconstructed.pmf(0.) == pytest.approx(.5)
+        assert reconstructed.pdf(0.) == 0.
+        assert np.all(np.isfinite(reconstructed.cdf(np.array([-11., -1., 0., 1., 11.]))))
+        np.testing.assert_allclose(
+            transform.pushforward_distribution(reconstructed).probabilities,
+            marginal.probabilities, atol=1e-12,
+        )
+        assert reconstructed.mean() == pytest.approx(reconstructed.expect(lambda x: x))
+        samples = reconstructed.rvs(size=10_000, random_state=0)
+        assert np.mean(samples == 0.) == pytest.approx(.5, abs=.02)
+        assert np.all(samples <= 0.) if reflect else np.all(samples >= 0.)
+        np.testing.assert_array_equal(
+            reconstructed.ppf(np.array([.6, .9]) if reflect else np.array([.1, .4])),
+            [0., 0.],
+        )
         with pytest.raises(ValueError):
-            transforms[1].validate(np.array([1. if reflect else -1.]))
-        # In infer mode admissible observations past the clipping point map to its atom.
-        assert transforms[0](1. if reflect else -1.) == (15 if reflect else 0)
+            transform.validate(np.array([1. if reflect else -1.]))
+        # Replay still clamps out-of-domain observations without validation.
+        assert transform(1. if reflect else -1.) == atom_code
 
     @pytest.mark.parametrize('mode', ['clipped', 'clipped_normal', 'clipped_genpareto'])
     def test_boundary_atom_alone_covers_requested_tail_mass(self, mode):
@@ -585,8 +579,8 @@ class TestQuantileDiscretize:
                 min_prob_left_tail=.15, data=values,
             ).finish().transformation
         )
-        assert isinstance(transform.inverse.piece_distributions[0], Delta)
-        assert transform.inverse.piece_bins[1] == 1
+        assert transform.inverse.piece_distributions[0] is None
+        np.testing.assert_array_equal(transform.bins[:2], [0., 0.])
         _, reconstructed = reconstructed_marginal(transform, values)
         assert reconstructed.pmf(0.) == .5
         assert reconstructed.cdf(-.1) == 0.
@@ -607,8 +601,8 @@ class TestQuantileDiscretize:
             ).finish().transformation
         )
         inverse = transform.inverse
-        law = inverse.piece_distributions[-2 if reflect else 1]
-        assert law is not None and not isinstance(law, Delta)
+        law = inverse.piece_distributions[-1 if reflect else 0]
+        assert law is not None
         lower, upper = law.support()
         assert upper <= 0 if reflect else lower >= 0
         _, reconstructed = reconstructed_marginal(transform, values)
@@ -633,7 +627,7 @@ class TestQuantileDiscretize:
         np.testing.assert_allclose(reconstructed.support(), [0., 10.])
         np.testing.assert_array_equal(reconstructed.pdf([-1., 11.]), [0., 0.])
 
-    @pytest.mark.parametrize('bound', ['infer', 'assume', 'keep'])
+    @pytest.mark.parametrize('bound', ['assume', 'keep'])
     def test_gpd_finite_endpoint_policy(self, bound):
         values = np.linspace(0., 1., 600)
         transform = (
@@ -705,10 +699,10 @@ class TestQuantileDiscretize:
             ).finish().transformation
         )
         assert transform.output_domain.cardinality <= 64
-        assert isinstance(transform.inverse.piece_distributions[0], Delta)
-        assert isinstance(transform.inverse.piece_distributions[-1], Delta)
+        np.testing.assert_array_equal(transform.bins[:2], [0., 0.])
+        np.testing.assert_array_equal(transform.bins[-2:], [63., 63.])
 
-    def test_explicit_all_atomic_data_needs_no_outer_bins_in_infer(self):
+    def test_explicit_all_atomic_data_needs_no_outer_bins(self):
         values = np.repeat(np.arange(32, dtype=float), 10)
         transform = (
             FloatingPointColumn().infer.quantile_discretize(
@@ -721,10 +715,13 @@ class TestQuantileDiscretize:
         assert reconstructed.cdf(-1.) == 0.
         assert reconstructed.cdf(32.) == 1.
 
-    def test_constant_data_reconstructs_as_one_delta(self):
+    @pytest.mark.parametrize('mode', ['auto', 'clipped_normal', 'clipped_genpareto'])
+    def test_constant_data_reconstructs_as_one_atom(self, mode):
         values = np.full(100, 3.)
         transform = (
-            FloatingPointColumn().infer.quantile_discretize(8, data=values)
+            FloatingPointColumn().infer.quantile_discretize(
+                8, left_tail=mode, right_tail=mode, data=values,
+            )
             .finish().transformation
         )
         _, reconstructed = reconstructed_marginal(transform, values)
@@ -753,18 +750,40 @@ class TestQuantileDiscretize:
         assert lattice.pmf(.3) >= continuous.pmf(.3)
         assert FixedPointColumn(1).check_decimals(lattice.rvs(size=100, random_state=0))
 
-    def test_fixed_point_boundary_uses_delta_for_wide_inferred_bin(self):
+    def test_fixed_point_boundary_uses_zero_width_bin(self):
         values = np.r_[np.full(60, .3), np.tile(np.arange(4, 11) / 10, 5)]
         transform = (
             FixedPointColumn(1, 0, 1).infer.quantile_discretize(12, data=values)
             .finish().transformation
         )
-        assert transform.input_domain.lb == 0
+        assert transform.input_domain.lb == .3
+        np.testing.assert_array_equal(transform.bins[:2], [.3, .3])
         assert np.all(transform([.3, .30000000000000004]) == 0)
         _, reconstructed = reconstructed_marginal(transform, values, fixed_point=False)
         assert reconstructed.pmf(.3) == pytest.approx(60 / len(values))
 
-    def test_fixed_point_support_follows_fitted_law_without_assuming_bounds(self):
+    @pytest.mark.parametrize('digits, endpoint', [(1, np.nextafter(.3, 1.)), (2, -1.13)])
+    @pytest.mark.parametrize('reflect', [False, True])
+    def test_fixed_point_clipping_bounds_preserve_lattice_endpoint(self, digits, endpoint, reflect):
+        canonical = np.round(endpoint, digits)
+        interior = np.round(canonical + np.tile(np.arange(1, 8), 5) * 10. ** -digits, digits)
+        values = np.r_[np.full(60, endpoint), interior]
+        if reflect:
+            values = -values
+            canonical = -canonical
+        transform = FixedPointColumn(digits).infer.quantile_discretize(
+            12, left_tail='uniform' if reflect else 'clipped',
+            right_tail='clipped' if reflect else 'uniform', data=values,
+        ).finish().transformation
+
+        atom_code = transform.output_domain.ub if reflect else 0
+        np.testing.assert_array_equal(transform.bins[atom_code:atom_code + 2], [canonical, canonical])
+        np.testing.assert_array_equal(transform(values[:60]), np.full(60, atom_code))
+        transform.validate(values)
+        _, reconstructed = reconstructed_marginal(transform, values, fixed_point=False)
+        assert reconstructed.pmf(canonical) == pytest.approx(60 / len(values))
+
+    def test_fixed_point_bounds_follow_fitted_support_by_default(self):
         values = np.r_[np.full(60, .3), np.tile(np.arange(4, 11) / 10, 5)]
         transform = (
             FixedPointColumn(1).infer.quantile_discretize(
@@ -773,7 +792,7 @@ class TestQuantileDiscretize:
         )
         _, reconstructed = reconstructed_marginal(transform, values)
 
-        assert transform.input_domain == FixedPointColumn(1)
+        assert transform.input_domain == FixedPointColumn(1, .3, 1.)
         np.testing.assert_allclose(reconstructed.support(), [.3, 1.])
         np.testing.assert_allclose(reconstructed.ppf(np.array([0., 1.])), [.3, 1.])
 
@@ -790,6 +809,8 @@ class TestQuantileDiscretize:
 
     @pytest.mark.parametrize('kwargs', [
         {'left_bound': 'invalid'},
+        {'left_bound': 'infer'},
+        {'right_bound': 'infer'},
         {'left_tail': None},
         {'left_tail': 'uniform', 'left_bound': 'keep'},
         {'left_tail': 'clipped', 'left_bound': 'keep'},
