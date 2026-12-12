@@ -11,8 +11,8 @@ from dicer.stats import DiscreteGenPareto, FiniteOrderedSupportDistribution as F
 def test_multiple_bins_condition_one_empirical_piece_and_uniform_middle():
     base = Finite(IntegerColumn(0, 11), np.arange(1, 13) / 78)
     _, t = IntegerColumn(0, 11).transform.digitize(
-        [2, 4, 6, 8, 10], left_tail=base, right_tail=base,
-        num_left_tail_bins=2, num_right_tail_bins=2,
+        [2, 4, 6, 8, 10], piece_bins=[0, 2, 4, 6],
+        piece_distributions=[base, None, base],
     ).unpack()
     np.testing.assert_array_equal(t.inverse.piece_bins, [0, 2, 4, 6])
     assert t.inverse.piece_distributions[1] is None
@@ -52,7 +52,9 @@ def test_explicit_piece_validation_and_zero_mass_fiber():
         with pytest.raises(ValueError, match='partition'):
             IntegerColumn(0, 5).transform.digitize([3], piece_bins=edges, piece_distributions=bases)
     with pytest.raises(ValueError, match='zero mass'):
-        IntegerColumn(0, 5).transform.digitize([3], middle_distribution=randint(0, 3))
+        IntegerColumn(0, 5).transform.digitize(
+            [3], piece_bins=[0, 2], piece_distributions=[randint(0, 3)],
+        )
 
 
 @pytest.mark.parametrize('middle', ['uniform', 'empirical'])
@@ -77,6 +79,16 @@ def test_quantile_ties_and_constant_unbounded_data():
         assert t.output_domain.cardinality < 20
         assert np.all(np.diff(t.cuts) > 0)
         np.testing.assert_array_equal(t(t.inverse(t(values), random_state=0)), t(values))
+
+
+def test_integer_quantile_edges_keep_the_maximum_cut():
+    transform = (
+        IntegerColumn(0, 2)
+        .infer.quantile_discretize(4, data=np.array([0, 0, 2, 2]))
+        .finish().transformation
+    )
+
+    np.testing.assert_array_equal(transform.bins, [0, 1, 2, 3])
 
 
 @pytest.mark.parametrize('name', ['genpareto', 'empirical', 'uniform'])

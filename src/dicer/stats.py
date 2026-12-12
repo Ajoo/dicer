@@ -59,12 +59,17 @@ class Distribution:
     def pmf(self, x):
         raise NotImplementedError
 
-    # generic pdf + pmf
+    # Density with respect to Lebesgue measure away from atoms and counting
+    # measure at atoms.
     def pxf(self, x):
-        return self.pdf(x) + self.pmf(x)
+        mass = self.pmf(x)
+        return np.where(mass > 0.0, mass, self.pdf(x))
     
     def logpxf(self, x):
-        return np.logaddexp(self.logpdf(x), self.logpmf(x))
+        mass = self.pmf(x)
+        with np.errstate(divide='ignore'):
+            log_mass = np.log(mass)
+        return np.where(mass > 0.0, log_mass, self.logpdf(x))
     
     def nnlf(self, x):
         return -np.sum(self.logpxf(x))
@@ -188,6 +193,66 @@ class ContinuousDistribution(NoAtomsMixin, OrderedDistribution):
 
 class DiscreteOrderedDistribution(NoDensityMixin, OrderedDistribution):
     pass
+
+
+class TruncatedContinuousDistribution(ContinuousDistribution):
+    """A scalar continuous law conditioned on a finite or infinite interval."""
+
+    def __init__(self, base, lower, upper):
+        self.base = as_distribution(base)
+        base_lower, base_upper = self.base.support()
+        lower, upper = max(lower, base_lower), min(upper, base_upper)
+        self.domain = d.FloatingPointColumn(lower, upper)
+        self._lower_cdf = self.base.cdf(lower)
+        self._upper_sf = self.base.sf(upper)
+        self._use_sf = self._lower_cdf > 0.5
+        self._mass = (
+            self.base.sf(lower) - self._upper_sf if self._use_sf
+            else self.base.cdf(upper) - self._lower_cdf
+        )
+        if self._mass <= 0:
+            raise ValueError('The reconstruction law has no mass in its interval.')
+
+    @property
+    def shape(self):
+        return ()
+
+    def pdf(self, x):
+        x = np.asarray(x)
+        density = np.where(
+            (x >= self.domain.lb) & (x <= self.domain.ub),
+            self.base.pdf(x) / self._mass, 0.0,
+        )
+        return np.where(np.isnan(x), np.nan, density)
+
+    def cdf(self, x):
+        x = np.clip(np.asarray(x), self.domain.lb, self.domain.ub)
+        mass = (
+            self.base.sf(self.domain.lb) - self.base.sf(x) if self._use_sf
+            else self.base.cdf(x) - self._lower_cdf
+        )
+        return np.clip(mass / self._mass, 0.0, 1.0)
+
+    def ppf(self, q):
+        q = np.asarray(q)
+        result = (
+            self.base.isf(self._upper_sf + (1 - q) * self._mass)
+            if self._use_sf
+            else self.base.ppf(self._lower_cdf + q * self._mass)
+        )
+        result = np.where(q == 0, self.domain.lb, result)
+        result = np.where(q == 1, self.domain.ub, result)
+        return np.where((q < 0) | (q > 1), np.nan, result)
+
+    def expect(self, func=None, lb=None, ub=None, conditional=False):
+        from scipy.integrate import quad
+
+        lower = self.domain.lb if lb is None else max(lb, self.domain.lb)
+        upper = self.domain.ub if ub is None else min(ub, self.domain.ub)
+        if func is None:
+            func = lambda x: x
+        value = quad(lambda x: func(x) * self.pdf(x), lower, upper)[0]
+        return value / (self.cdf(upper) - self.cdf(lower)) if conditional else value
 
 
 class DiscreteGenPareto(DiscreteOrderedDistribution):

@@ -4,7 +4,7 @@ from scipy.stats import norm, truncnorm, uniform
 from scipy.integrate import trapezoid
 
 from dicer import domain as d
-from dicer.stats import FiniteOrderedSupportDistribution, as_distribution
+from dicer.stats import Delta, FiniteOrderedSupportDistribution, as_distribution
 from dicer.transform._base import (
     ConfigurableSeriesTransformation,
     SeriesTransformation,
@@ -54,6 +54,8 @@ def test_clip_pushforward_has_boundary_atoms_and_interior_density():
         clipped.cdf(y),
         [0.0, norm.cdf(-1.0), 0.5, 1.0, 1.0],
     )
+    assert clipped.pxf(-1.0) == pytest.approx(clipped.pmf(-1.0))
+    assert clipped.logpxf(-1.0) == pytest.approx(clipped.logpmf(-1.0))
 
     q = np.array([0.0, 0.1, 0.5, 0.9, 1.0])
     np.testing.assert_allclose(clipped.ppf(q), np.clip(norm.ppf(q), -1.0, 1.0))
@@ -519,8 +521,8 @@ def test_digitize_pushforward():
     _, t = (d.FloatingPointColumn()
         .transform.digitize(
             bins,
-            left_tail=left_tail,
-            right_tail=right_tail,
+            piece_bins=[0, 1, 5, 6],
+            piece_distributions=[left_tail, None, right_tail],
             )
         .unpack())
 
@@ -541,8 +543,8 @@ def test_digitize_pulback():
     _, t = (d.FloatingPointColumn()
         .transform.digitize(
             bins,
-            left_tail=left_tail,
-            right_tail=right_tail,
+            piece_bins=[0, 1, 5, 6],
+            piece_distributions=[left_tail, None, right_tail],
             )
         .unpack())
 
@@ -1289,6 +1291,71 @@ class TestFiniteOrderedSupportDistribution:
 # ExplodedPushedForwardDistribution
 # ===========================================================================
 
+def test_inverse_digitize_reconstructs_zero_width_bins_as_atoms():
+    _, digitize = (
+        d.FloatingPointColumn(0.0, 10.0)
+        .transform.digitize(np.array([0.0, 2.7, 5.0, 5.0, 9.0]))
+        .unpack()
+    )
+    probabilities = np.array([0.3, 0.1, 0.1, 0.2, 0.1, 0.2])
+    discrete = FiniteOrderedSupportDistribution(
+        digitize.output_domain,
+        probabilities,
+    )
+
+    reconstructed = digitize.pullback_distribution(discrete)
+
+    np.testing.assert_allclose(reconstructed.pmf([0.0, 1.0, 5.0]), [0.3, 0.0, 0.2])
+    np.testing.assert_allclose(
+        reconstructed.pdf([0.0, 1.0, 5.0]),
+        [0.0, 0.1 / 2.7, 0.0],
+    )
+    np.testing.assert_allclose(
+        reconstructed.cdf([0.0, 1.0, 5.0]),
+        [0.3, 0.3 + 0.1 / 2.7, 0.7],
+    )
+    np.testing.assert_allclose(reconstructed.pxf([0.0, 5.0]), [0.3, 0.2])
+    np.testing.assert_allclose(
+        reconstructed.logpxf([0.0, 5.0]),
+        np.log([0.3, 0.2]),
+    )
+    np.testing.assert_allclose(
+        digitize.pushforward_distribution(reconstructed).probabilities,
+        probabilities,
+    )
+    assert reconstructed.ppf(0.2) == 0.0
+    assert reconstructed.mean() == pytest.approx(reconstructed.expect(lambda x: x))
+    samples = reconstructed.rvs(size=20_000, random_state=0)
+    assert np.mean(samples == 0.0) == pytest.approx(0.3, abs=0.015)
+
+
+def test_endpoint_atoms_and_batched_marginals():
+    input_domain = d.FloatingPointColumn(0., 6.)
+    _, digitize = input_domain.transform.digitize(
+        np.array([0., 2., 4., 6.]),
+        piece_bins=[0, 1, 4, 5],
+        piece_distributions=[Delta(input_domain, 0.), None, Delta(input_domain, 6.)],
+    ).unpack()
+    probabilities = np.array([[.5, .1, .1, .1, .2], [.1, .1, .1, .2, .5]])
+    marginal = FiniteOrderedSupportDistribution(digitize.output_domain, probabilities)
+    reconstructed = digitize.pullback_distribution(marginal)
+
+    np.testing.assert_array_equal(digitize([-3., 0., 1., 5., 6., 9.]), [0, 0, 1, 3, 4, 4])
+    np.testing.assert_allclose(reconstructed.pmf(0.), probabilities[:, 0])
+    np.testing.assert_allclose(reconstructed.pmf(6.), probabilities[:, -1])
+    np.testing.assert_array_equal(reconstructed.pdf(0.), [0., 0.])
+    np.testing.assert_array_equal(reconstructed.cdf(-1.), [0., 0.])
+    np.testing.assert_array_equal(reconstructed.cdf(7.), [1., 1.])
+    np.testing.assert_allclose(reconstructed.mean(), probabilities @ [0., 1., 3., 5., 6.])
+    np.testing.assert_array_equal(reconstructed.ppf(0.), [0., 0.])
+    np.testing.assert_array_equal(reconstructed.ppf(1.), [6., 6.])
+    np.testing.assert_allclose(
+        digitize.pushforward_distribution(reconstructed).probabilities, probabilities,
+    )
+    samples = reconstructed.rvs(size=(500, 2), random_state=0)
+    np.testing.assert_array_equal(digitize(samples), marginal.rvs(size=(500, 2), random_state=0))
+
+
 class TestExplodedPushedForwardDistribution:
     """Full API coverage for ExplodedPushedForwardDistribution.
 
@@ -1303,7 +1370,10 @@ class TestExplodedPushedForwardDistribution:
         right_tail = truncnorm(3., np.inf)
 
         _, dig = (d.FloatingPointColumn()
-            .transform.digitize(bins, left_tail=left_tail, right_tail=right_tail)
+            .transform.digitize(
+                bins, piece_bins=[0, 1, 5, 6],
+                piece_distributions=[left_tail, None, right_tail],
+            )
             .unpack())
         # dig is the Digitize transformation; dig.inverse is ContinuousInverseDigitize
         cid = dig.inverse
@@ -1487,7 +1557,7 @@ class TestExplodedPushedForwardDistribution:
         py_discrete, cid, px = setup
         np.testing.assert_allclose(px.expect(lambda y: y), px.mean(), rtol=1e-6)
 
-    # --- multi-tail-bin regression (num_*_tail_bins=2 exposes cdf formula bug) ---
+    # --- multi-bin reconstruction-piece regression ---
 
     @pytest.fixture
     def setup_multi_tail(self):
@@ -1499,10 +1569,8 @@ class TestExplodedPushedForwardDistribution:
         _, dig = (d.FloatingPointColumn()
             .transform.digitize(
                 bins,
-                left_tail=left_tail,
-                right_tail=right_tail,
-                num_left_tail_bins=2,
-                num_right_tail_bins=2,
+                piece_bins=[0, 2, 4, 6],
+                piece_distributions=[left_tail, None, right_tail],
             )
             .unpack())
         cid = dig.inverse
@@ -1556,7 +1624,10 @@ class TestExplodedPushedForwardDistribution:
         right_tail = truncnorm(3., np.inf)
 
         _, dig = (d.FloatingPointColumn()
-            .transform.digitize(bins, left_tail=left_tail, right_tail=right_tail)
+            .transform.digitize(
+                bins, piece_bins=[0, 1, 5, 6],
+                piece_distributions=[left_tail, None, right_tail],
+            )
             .unpack())
         cid = dig.inverse
 
