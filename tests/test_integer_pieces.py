@@ -137,7 +137,7 @@ def test_quantile_bound_policies_are_independent(left_assumed, bounded, family):
 
 def test_quantile_bound_defaults_and_positional_tail_arguments():
     t = IntegerColumn().infer.quantile_discretize(
-        5, 'empirical', 'empirical', .2, .2, data=np.arange(20),
+        5, 'empirical', 'empirical', 'uniform', .2, .2, data=np.arange(20),
     ).finish().transformation
     assert t.input_domain == IntegerColumn(0, 19)
 
