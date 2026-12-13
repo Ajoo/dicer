@@ -288,9 +288,11 @@ class FloatingPointInferences(ColumnInferences):
             'auto' detects a boundary atom, otherwise uses ordinary uniform
             bins on bounded sides and a normal tail on unbounded sides.
             Explicit modes are 'uniform', 'normal', 'genpareto', 'clipped',
-            'clipped_normal', and 'clipped_genpareto'. Clipped modes declare
-            an atom at the observed extreme. None requires a finite declared
-            bound and uses ordinary uniform reconstruction.
+            'clipped_normal', and 'clipped_genpareto'. Clipped modes add an
+            atom when its observed mass meets min_boundary_atom_prob;
+            otherwise they use uniform, normal, or genpareto respectively.
+            None requires a finite declared bound and uses ordinary uniform
+            reconstruction.
         min_prob_left_tail, min_prob_right_tail : float or None, optional
             Minimum fraction of all observations in the tail region, including
             atoms. Defaults to 0.05 for parametric modes and zero otherwise.
@@ -303,8 +305,8 @@ class FloatingPointInferences(ColumnInferences):
             Detect interior spikes when True, or use explicit interior values.
             Observed extremes are controlled by the tail modes.
         min_boundary_atom_prob : float or None, optional
-            Automatic clipping-atom threshold; defaults to 1 / num_bins.
-            Explicit clipped modes bypass this threshold.
+            Clipping-atom threshold for auto and clipped modes; defaults to
+            1 / num_bins. Set to zero to force an atom in clipped modes.
         min_interior_atom_prob : float or None, optional
             Interior detection threshold; defaults to 2 / (num_bins - 1).
         min_atom_ratio : float, optional
@@ -334,9 +336,7 @@ class FloatingPointInferences(ColumnInferences):
             np.ones(counts.size, dtype=bool) if precision is None
             else _infer_fixed_point_atoms(unique_keys, counts, 0, min_atom_ratio)
         )
-        boundary_atoms = prominent[[0, -1]] & (
-            counts[[0, -1]] >= min_boundary_atom_prob * vals.size
-        )
+        boundary_atoms = counts[[0, -1]] >= min_boundary_atom_prob * vals.size
         extremes = np.array([vals.min(), vals.max()], dtype=float)
         if precision is not None:
             extremes = observed.snap_to_grid(extremes)
@@ -361,10 +361,15 @@ class FloatingPointInferences(ColumnInferences):
                 else np.rint(extremes[side] / precision) == np.rint(declared[side] / precision)
             )
             if mode == 'auto':
-                if boundary_atoms[side] and (bounds[side] != 'keep' or coincides):
+                if (
+                    boundary_atoms[side] and prominent[0 if side == 0 else -1]
+                    and (bounds[side] != 'keep' or coincides)
+                ):
                     mode = 'clipped'
                 else:
                     mode = None if np.isfinite(declared[side]) else 'normal'
+            if mode is not None and mode.startswith('clipped') and not boundary_atoms[side]:
+                mode = 'uniform' if mode == 'clipped' else mode.removeprefix('clipped_')
             is_clipped = mode is not None and mode.startswith('clipped')
             if bounds[side] == 'keep' and is_clipped:
                 if not coincides:

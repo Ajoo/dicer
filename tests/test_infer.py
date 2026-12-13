@@ -652,16 +652,63 @@ class TestQuantileDiscretize:
         )
         assert transform.inverse.piece_distributions == [None]
 
-    def test_explicit_clipped_bypasses_boundary_detection_threshold(self):
+    @pytest.mark.parametrize('mode', ['clipped', 'clipped_normal', 'clipped_genpareto'])
+    @pytest.mark.parametrize('reflect', [False, True])
+    @pytest.mark.parametrize('atom_probability', [None, .06, .05, 0.])
+    def test_explicit_clipped_respects_boundary_atom_threshold(self, mode, reflect, atom_probability):
         values = np.r_[np.zeros(10), np.linspace(.1, 10., 190)]
-        transform = (
-            FloatingPointColumn().infer.quantile_discretize(
-                16, left_tail='clipped', right_tail='uniform',
-                min_boundary_atom_prob=.9, data=values,
-            ).finish().transformation
+        if reflect:
+            values = -values
+        options = dict(
+            left_tail='uniform' if reflect else mode,
+            right_tail=mode if reflect else 'uniform',
+            min_prob_left_tail=.2, min_prob_right_tail=.2,
         )
+        transform = FloatingPointColumn().infer.quantile_discretize(
+            16, min_boundary_atom_prob=atom_probability, data=values, **options,
+        ).finish().transformation
         _, reconstructed = reconstructed_marginal(transform, values)
-        assert reconstructed.pmf(0.) == .05
+        has_atom = atom_probability is not None and atom_probability <= .05
+        assert reconstructed.pmf(0.) == pytest.approx(.05 if has_atom else 0.)
+        atom_code = transform.output_domain.ub if reflect else 0
+        assert (transform.bins[atom_code] == transform.bins[atom_code + 1]) == has_atom
+        if not has_atom:
+            options['right_tail' if reflect else 'left_tail'] = (
+                'uniform' if mode == 'clipped' else mode.removeprefix('clipped_')
+            )
+            ordinary = FloatingPointColumn().infer.quantile_discretize(
+                16, data=values, **options,
+            ).finish().transformation
+            np.testing.assert_array_equal(transform.bins, ordinary.bins)
+            _, expected = reconstructed_marginal(ordinary, values)
+            np.testing.assert_allclose(reconstructed.cdf(np.linspace(-11., 11., 101)),
+                                       expected.cdf(np.linspace(-11., 11., 101)))
+
+    @pytest.mark.parametrize('mode', ['clipped', 'clipped_normal', 'clipped_genpareto'])
+    def test_clipped_below_threshold_can_keep_a_different_declared_bound(self, mode):
+        values = np.r_[np.zeros(10), np.linspace(.1, 10., 190)]
+        transform = FloatingPointColumn(-1, 11).infer.quantile_discretize(
+            16, left_tail=mode, right_tail='uniform', min_boundary_atom_prob=.06,
+            min_prob_left_tail=.2, left_bound='keep', right_bound='keep', data=values,
+        ).finish().transformation
+        assert transform.input_domain == FloatingPointColumn(-1, 11)
+        _, reconstructed = reconstructed_marginal(transform, values)
+        np.testing.assert_allclose(reconstructed.support(), [-1., 11.])
+        assert reconstructed.pmf(0.) == 0.
+
+    @pytest.mark.parametrize('reflect', [False, True])
+    @pytest.mark.parametrize('atom_probability', [.1, 0.])
+    def test_explicit_fixed_point_clipping_uses_mass_without_neighbour_ratio(self, reflect, atom_probability):
+        values = np.arange(21) / 10
+        if reflect:
+            values = -values
+        transform = FixedPointColumn(1).infer.quantile_discretize(
+            12, left_tail='uniform' if reflect else 'clipped',
+            right_tail='clipped' if reflect else 'uniform',
+            min_boundary_atom_prob=atom_probability, data=values,
+        ).finish().transformation
+        _, reconstructed = reconstructed_marginal(transform, values, fixed_point=False)
+        assert reconstructed.pmf(0.) == pytest.approx(1/21 if atom_probability == 0. else 0.)
 
     @pytest.mark.parametrize('interior_atoms', [True, [0.]])
     def test_interior_spikes_are_separate_from_boundary_clipping(self, interior_atoms):
