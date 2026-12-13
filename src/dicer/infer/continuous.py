@@ -327,7 +327,7 @@ class FloatingPointInferences(ColumnInferences):
         observed = domain.observed
         declared = [observed.lb, observed.ub]
         precision = getattr(observed, 'precision', None)
-        keys = vals if precision is None else _fixed_point_indices(vals, precision)
+        keys = vals if precision is None else observed._to_indices(vals)
         unique_keys, first, counts = np.unique(keys, return_index=True, return_counts=True)
         candidates = vals[first]
         prominent = (
@@ -337,9 +337,9 @@ class FloatingPointInferences(ColumnInferences):
         boundary_atoms = prominent[[0, -1]] & (
             counts[[0, -1]] >= min_boundary_atom_prob * vals.size
         )
-        extremes = [vals.min(), vals.max()]
+        extremes = np.array([vals.min(), vals.max()], dtype=float)
         if precision is not None:
-            extremes = np.round(extremes, observed.decimals)
+            extremes = observed.snap_to_grid(extremes)
         modes = [left_tail, right_tail]
         bounds = [left_bound, right_bound]
         probabilities = [min_prob_left_tail, min_prob_right_tail]
@@ -398,7 +398,7 @@ class FloatingPointInferences(ColumnInferences):
             if interior.ndim != 1 or not np.all(np.isfinite(interior)):
                 raise ValueError('interior_atoms must be a boolean or finite one-dimensional values.')
             observed.validate(interior)
-            interior_keys = interior if precision is None else _fixed_point_indices(interior, precision)
+            interior_keys = interior if precision is None else observed._to_indices(interior)
             _, first = np.unique(interior_keys, return_index=True)
             interior = interior[first]
             if np.any((interior_keys <= unique_keys[0]) | (interior_keys >= unique_keys[-1])):
@@ -407,7 +407,7 @@ class FloatingPointInferences(ColumnInferences):
         atom_values = np.unique(np.r_[interior, [
             extremes[side] for side in (0, 1) if clipped[side]
         ]])
-        atom_keys = atom_values if precision is None else _fixed_point_indices(atom_values, precision)
+        atom_keys = atom_values if precision is None else observed._to_indices(atom_values)
         continuous_vals = vals[~np.isin(keys, atom_keys)]
         model_bounds = [
             extremes[side] if clipped[side] else declared[side] for side in (0, 1)
@@ -454,10 +454,6 @@ class FloatingPointInferences(ColumnInferences):
         for side in (0, 1):
             if bounds[side] == 'assume' and np.isfinite(model_bounds[side]):
                 endpoint = model_bounds[side]
-                if precision is not None:
-                    # Preserve an exact lattice endpoint through the assumption's
-                    # inward rounding, despite decimal multiplication error.
-                    endpoint = np.nextafter(endpoint, -np.inf if side == 0 else np.inf)
                 domain = (
                     domain.assume.ge(endpoint) if side == 0
                     else domain.assume.le(endpoint)
@@ -495,10 +491,6 @@ class FixedPointInferences(FloatingPointInferences):
     ):
         """Keep the already-declared fixed-point precision unchanged."""
         return domain
-
-
-def _fixed_point_indices(values, precision):
-    return np.rint(np.asarray(values) / precision).astype(np.int64)
 
 
 def _infer_fixed_point_atoms(indices, counts, min_count, min_ratio):

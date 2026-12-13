@@ -260,7 +260,7 @@ class TestFixedPointInferences:
         )
         reconstructed = transform.inverse(result.unpack('data'))
         np.testing.assert_allclose(reconstructed, data)
-        assert FixedPointColumn(2).check_decimals(reconstructed)
+        assert FixedPointColumn(2).check_decimals(reconstructed).all()
         continuous = transform.inverse(
             result.unpack('data'),
             fixed_point=False,
@@ -298,7 +298,7 @@ class TestFixedPointInferences:
             np.array([-1.0, 0.0, 1.0]),
             random_state=123,
         )
-        assert FixedPointColumn(2).check_decimals(reconstructed)
+        assert FixedPointColumn(2).check_decimals(reconstructed).all()
 
     def test_to_quantiles_uses_optional_fixed_point_projection(self, data):
         result = self.tracker(data).infer.to_quantiles(num_quantiles=20)
@@ -366,13 +366,13 @@ class TestFixedPointInferences:
             np.arange(5),
             random_state=123,
         )
-        assert FixedPointColumn(2).check_decimals(reconstructed)
+        assert FixedPointColumn(2).check_decimals(reconstructed).all()
         continuous = transform.inverse(
             np.arange(5),
             random_state=123,
             fixed_point=False,
         )
-        assert not FixedPointColumn(2).check_decimals(continuous)
+        assert not FixedPointColumn(2).check_decimals(continuous).all()
 
 
 # ---------------------------------------------------------------------------
@@ -748,7 +748,7 @@ class TestQuantileDiscretize:
         _, lattice = reconstructed_marginal(transform, values)
         assert continuous.pmf(.3) == pytest.approx(60 / len(values))
         assert lattice.pmf(.3) >= continuous.pmf(.3)
-        assert FixedPointColumn(1).check_decimals(lattice.rvs(size=100, random_state=0))
+        assert FixedPointColumn(1).check_decimals(lattice.rvs(size=100, random_state=0)).all()
 
     def test_fixed_point_boundary_uses_zero_width_bin(self):
         values = np.r_[np.full(60, .3), np.tile(np.arange(4, 11) / 10, 5)]

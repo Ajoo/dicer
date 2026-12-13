@@ -488,65 +488,66 @@ class RoundedPushedForwardDistribution(NoDensityMixin, PushedForwardDistribution
     def _precision(self):
         return self.domain.precision
 
-    def _is_output_value(self, y):
-        y = np.asarray(y)
-        nearest = np.rint(y / self._precision) * self._precision
-        valid = np.isclose(
-            y,
-            nearest,
-            rtol=getattr(self.domain, 'rtol', 0.0),
-            atol=getattr(self.domain, 'atol', 0.0),
-        )
-        return valid & (y >= self.domain.lb) & (y <= self.domain.ub)
-
-    def _floor_output(self, y):
-        y = np.asarray(y)
-        finite = np.isfinite(y)
-        safe_y = np.where(finite, y, 0.0)
-        scaled = np.nextafter(safe_y / self._precision, np.inf)
-        floored = np.floor(scaled) * self._precision
-        return np.where(finite, floored, y)
-
     def pmf(self, y):
         y = np.asarray(y)
+        to_indices = getattr(self.domain, '_to_indices', np.rint)
+        indices = to_indices(np.asarray(y, dtype=float))
+        canonical = (
+            self.domain._from_indexes(indices) if hasattr(self.domain, '_from_indexes')
+            else indices
+        )
         transformation = self.transformation
-        lower = transformation.pullback_lb(y)
-        upper = transformation.pullback_ub(y)
+        lower = transformation.pullback_lb(canonical)
+        upper = transformation.pullback_ub(canonical)
 
-        lower_cdf = self.dist.cdf(lower)
-        upper_cdf = self.dist.cdf(upper)
+        lower_cdf = np.asarray(self.dist.cdf(lower), dtype=float)
+        upper_cdf = np.asarray(self.dist.cdf(upper), dtype=float)
         mass = np.where(
             upper_cdf <= 0.5,
             upper_cdf - lower_cdf,
             self.dist.sf(lower) - self.dist.sf(upper),
         )
         mass = mass + np.where(
-            transformation(lower) == y,
+            transformation(lower) == canonical,
             self.dist.pmf(lower),
             0.0,
         )
         mass = mass - np.where(
-            transformation(upper) == y,
+            transformation(upper) == canonical,
             0.0,
             self.dist.pmf(upper),
         )
-        mass = np.where(self._is_output_value(y), mass, 0.0)
+        valid = self.domain.check_decimals(y, indices) if hasattr(self.domain, 'check_decimals') else y == canonical
+        lower, upper = getattr(self.domain, '_index_bounds', (self.domain.lb, self.domain.ub))
+        valid &= (indices >= lower) & (indices <= upper)
+        mass = np.where(valid, mass, 0.0)
         return np.where(np.isnan(y), np.nan, mass)
 
     def cdf(self, y):
-        y = np.asarray(y)
+        y = np.asarray(y, dtype=float)
+        domain = self.domain
         transformation = self.transformation
-        output = self._floor_output(y)
-        safe_output = np.where(np.isfinite(output), output, 0.0)
-        upper = transformation.pullback_ub(safe_output)
-        mapped_upper = transformation(upper)
+        to_indices = getattr(domain, '_to_indices', np.asarray)
+
+        # Last output lattice point at or below the query, allowing its tolerance.
+        safe_y = np.where(np.isfinite(y), y, 0.0)
+        indices = np.floor(safe_y / domain.precision)
+        if hasattr(domain, 'check_decimals'):
+            nearest = to_indices(safe_y)
+            indices = np.where(domain.check_decimals(safe_y, nearest), nearest, indices)
+            output = domain._from_indexes(indices)
+        else:
+            output = indices
+
+        # Include the cell's upper endpoint only if it rounds to this output.
+        upper = transformation.pullback_ub(output)
+        rounds_right = to_indices(transformation(upper)) > indices
         cumulative = self.dist.cdf(upper) - np.where(
-            mapped_upper > y,
-            self.dist.pmf(upper),
-            0.0,
+            rounds_right, self.dist.pmf(upper), 0.0,
         )
-        cumulative = np.where((y < self.domain.lb) | np.isneginf(y), 0.0, cumulative)
-        cumulative = np.where((y >= self.domain.ub) | np.isposinf(y), 1.0, cumulative)
+        lower, upper = getattr(domain, '_index_bounds', (domain.lb, domain.ub))
+        cumulative = np.where((indices < lower) | np.isneginf(y), 0.0, cumulative)
+        cumulative = np.where((indices >= upper) | np.isposinf(y), 1.0, cumulative)
         return np.where(np.isnan(y), np.nan, cumulative)
 
     def ppf(self, q):
@@ -575,40 +576,32 @@ class AtomicScaledPushedForwardDistribution(
     def _precision(self):
         return self.domain.precision
 
-    def _is_output_value(self, y):
-        nearest = np.rint(y / self._precision) * self._precision
-        return (
-            np.isclose(
-                y,
-                nearest,
-                rtol=self.domain.rtol,
-                atol=self.domain.atol,
-            )
-            & (y >= self.domain.lb)
-            & (y <= self.domain.ub)
-        )
-
     def pmf(self, y):
         y = np.asarray(y)
-        index = np.rint(y / self._precision)
-        mass = self.dist.pmf(index)
-        mass = np.where(self._is_output_value(y), mass, 0.0)
+        indices = self.domain._to_indices(y)
+        mass = self.dist.pmf(np.asarray(indices, dtype=float))
+        lower, upper = self.domain._index_bounds
+        valid = self.domain.check_decimals(y, indices) & (indices >= lower) & (indices <= upper)
+        mass = np.where(valid, mass, 0.0)
         return np.where(np.isnan(y), np.nan, mass)
 
     def cdf(self, y):
-        y = np.asarray(y)
+        y = np.asarray(y, dtype=float)
         finite = np.isfinite(y)
         safe_y = np.where(finite, y, 0.0)
-        index = np.floor(
-            np.nextafter(safe_y / self._precision, np.inf)
+        nearest = self.domain._to_indices(safe_y)
+        index = np.where(
+            self.domain.check_decimals(safe_y, nearest),
+            nearest, np.floor(safe_y / self._precision),
         )
         cumulative = self.dist.cdf(index)
-        cumulative = np.where((y < self.domain.lb) | np.isneginf(y), 0.0, cumulative)
-        cumulative = np.where((y >= self.domain.ub) | np.isposinf(y), 1.0, cumulative)
+        lower, upper = self.domain._index_bounds
+        cumulative = np.where((index < lower) | np.isneginf(y), 0.0, cumulative)
+        cumulative = np.where((index >= upper) | np.isposinf(y), 1.0, cumulative)
         return np.where(np.isnan(y), np.nan, cumulative)
 
     def ppf(self, q):
-        return self.dist.ppf(q) * self._precision
+        return self.domain._from_indexes(self.dist.ppf(q))
 
 
 class UniformDequantizedPushedForwardDistribution(
@@ -1064,13 +1057,13 @@ class FixedPointTransformations(FloatingPointTransformations):
             left_dist: Distribution=None,
             right_dist: Distribution=None,
             ):
-        if lb is not None and not self.domain.check_decimals(lb):
+        if lb is not None and not np.all(self.domain.check_decimals(lb)):
             raise NotImplementedError(
                 "clip on a fixed-point domain with a non fixed-point lower bound"
                 f"is not supported. Got {lb} which does not have {self.domain.decimals} decimals."
             )
 
-        if ub is not None and not self.domain.check_decimals(ub):
+        if ub is not None and not np.all(self.domain.check_decimals(ub)):
             raise NotImplementedError(
                 "clip on a fixed-point domain with a non fixed-point upper bound"
                 f"is not supported. Got {ub} which does not have {self.domain.decimals} decimals."
@@ -1354,7 +1347,7 @@ class FinitePrecisionDigitize(Digitize):
         self._cut_indices = indices.astype(np.int64) + goes_left
 
     def apply(self, x, random_state=None):
-        indices = np.rint(np.asarray(x) / self._precision)
+        indices = self.input_domain._to_indices(x)
         return np.searchsorted(self._cut_indices, indices, side='right')
 
     @property
@@ -1632,8 +1625,7 @@ class FixedPointToInt(AtomizingTransformation):
         ))
 
     def apply(self, x, random_state=None):
-        h = 10**self.decimals
-        return np.round(x*h).astype(np.int64)
+        return self.input_domain._to_indices(x).astype(np.int64)
 
     def pushforward_distribution(self, distribution):
         return RoundedPushedForwardDistribution(distribution, self)
@@ -1648,15 +1640,7 @@ class FixedPointToInt(AtomizingTransformation):
 
     @property
     def output_domain(self):
-        h = 10**self.decimals
-        lb = self.input_domain.lb
-        if np.isfinite(lb):
-            lb = round(lb * h)
-
-        ub = self.input_domain.ub
-        if np.isfinite(ub):
-            ub = round(ub * h)
-        return d.IntegerColumn(lb, ub)
+        return d.IntegerColumn(*self.input_domain._index_bounds)
 
     @property
     def decimals(self):
@@ -1677,14 +1661,10 @@ class IntToFixedPoint(PushforwardMixin, Transformation):
 
     def restrict_output_domain(self, output_domain):
         _check_bound_restriction(self.output_domain, output_domain)
-        h = 10**self.decimals
-        lb = round(output_domain.lb * h) if np.isfinite(output_domain.lb) else output_domain.lb
-        ub = round(output_domain.ub * h) if np.isfinite(output_domain.ub) else output_domain.ub
-        return self.restrict_input_domain(d.IntegerColumn(lb, ub))
+        return self.restrict_input_domain(d.IntegerColumn(*output_domain._index_bounds))
 
     def apply(self, x, random_state=None):
-        h = 10**-self.decimals
-        return np.asarray(x, dtype=float)*h
+        return self.output_domain._from_indexes(x)
 
     @property
     def output_domain(self):
