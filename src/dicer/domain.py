@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import copy
-from math import ceil, floor
+from math import ceil, floor, isfinite
 from numbers import Real
 from typing import ClassVar, Hashable, Protocol
 
@@ -244,7 +244,6 @@ class FinitePrecisionMixin: #(Protocol):
     def precision(self):
         return 10 ** -self.decimals
 
-
 class IntegerColumn(FinitePrecisionMixin, OrderedColumn, MaybeFinite):
     decimals: ClassVar[type] = 0
     _check_dtype: ClassVar[type] = np.integer
@@ -374,9 +373,9 @@ class ContinuousColumn(OrderedColumn):
         upper_bound=np.inf,
         nullable=False,
     ):
-        self._validate_bounds(lower_bound, upper_bound)
         self.lb = lower_bound
         self.ub = upper_bound
+        self._validate_bounds(self.lb, self.ub)
         if nullable:
             self.missing_value = _NATIVE_MISSING
 
@@ -409,26 +408,76 @@ class FixedPointColumn(FinitePrecisionMixin, ContinuousColumn):
         # Negative digits are allowed: -1 means multiples of 10, -2 of 100, ...
         if digits % 1 != 0:
             raise ValueError('digits must be an integer.')
-        super().__init__(lower_bound, upper_bound, nullable=nullable)
         self.decimals = int(digits)
+        super().__init__(lower_bound, upper_bound, nullable=nullable)
+
+    def snap_to_grid(self, values):
+        """Round values to the lattice without clipping."""
+        return np.round(np.asarray(values, dtype=float), self.decimals)
+    
+    def _to_indices(self, values):
+        """Convert to lattice indices, retaining unbounded values for replay."""
+        values = np.asarray(values)
+        if self.decimals == 0 and np.issubdtype(values.dtype, np.integer):
+            return values
+        indices = np.rint(np.asarray(values, dtype=float) * 10 ** self.decimals)
+        if np.all((indices >= -(2 ** 63)) & (indices < 2 ** 63)):
+            return indices.astype(np.int64)
+        return indices
+
+    def _from_indexes(self, indexes):
+        """Convert lattice indexes to floating-point values."""
+        return np.asarray(indexes, dtype=float) / 10 ** self.decimals
+
+    def _bound_index(self, value, rounding):
+        if not isfinite(value):
+            return value
+        if isinstance(value, np.integer):
+            value = int(value)
+        scaled = value * 10 ** self.decimals
+        nearest = round(scaled)
+        return nearest if self.check_decimals(value, nearest) else rounding(scaled)
+
+    @property
+    def lb(self):
+        return float(self._from_indexes(self._lb_index))
+
+    @lb.setter
+    def lb(self, value):
+        self._lb_index = self._bound_index(value, ceil)
+
+    @property
+    def ub(self):
+        return float(self._from_indexes(self._ub_index))
+
+    @ub.setter
+    def ub(self, value):
+        self._ub_index = self._bound_index(value, floor)
+
+    @property
+    def _index_bounds(self):
+        return self._lb_index, self._ub_index
 
     def __eq__(self, other):
-        matching_bounds = super().__eq__(other)
-        if matching_bounds is NotImplemented:
-            return matching_bounds
-        
-        return matching_bounds and self.decimals == other.decimals
+        if not isinstance(other, type(self)):
+            return NotImplemented
+        return (
+            self.decimals == other.decimals
+            and self._index_bounds == other._index_bounds
+            and missing_values_equal(self.missing_value, other.missing_value)
+        )
     
-    def check_decimals(self, values):
-        precision = 10 ** -self.decimals
-        remainder = np.remainder(values, precision)
-        distance = np.minimum(remainder, precision - remainder)
-        return np.all(distance <= self.rtol * precision + self.atol)
+    def check_decimals(self, values, indices=None):
+        """Check lattice membership, optionally reusing precomputed indices."""
+        values = np.asarray(values, dtype=float)
+        nearest = self.snap_to_grid(values) if indices is None else self._from_indexes(indices)
+        tolerance = self.rtol * self.precision + self.atol
+        return np.isfinite(values) & np.isclose(values, nearest, rtol=0, atol=tolerance)
 
     def validate(self, values) -> None:
-        super().validate(values)
         observed = np.asarray(self.observed_values(values))
-        if not self.check_decimals(observed):
+        indices = self._to_indices(observed)
+        if not np.all(self.check_decimals(observed, indices)):
             if self.decimals < 0:
                 raise ValueError(
                     f'Values must be multiples of {10 ** -self.decimals}.'
@@ -436,16 +485,15 @@ class FixedPointColumn(FinitePrecisionMixin, ContinuousColumn):
             raise ValueError(
                 f'Values must have at most {self.decimals} decimal places.'
             )
+        if not np.all((indices >= self._lb_index) & (indices <= self._ub_index)):
+            raise ValueError(f'Values must lie within [{self.lb!r}, {self.ub!r}].')
 
     def __repr__(self):
         return f'fixed-point ({self.decimals} digits): ({self.lb}, {self.ub})'
 
     @staticmethod
     def from_floating(domain, decimals):
-        h = 10**decimals
-        lb = ceil(domain.lb * h)/h if np.isfinite(domain.lb) else domain.lb
-        ub = floor(domain.ub * h)/h if np.isfinite(domain.ub) else domain.ub
-        result = FixedPointColumn(decimals, lb, ub)
+        result = FixedPointColumn(decimals, domain.lb, domain.ub)
         result.dtype = domain.dtype
         result.missing_value = domain.missing_value
         return result

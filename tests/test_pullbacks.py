@@ -213,7 +213,7 @@ def test_round_to_fixed_point_has_lazy_atomic_pushforward():
     np.testing.assert_allclose(rounded.ppf(q), expected_quantiles)
 
     samples = rounded.rvs(size=100, random_state=42)
-    assert d.FixedPointColumn(2).check_decimals(samples)
+    assert d.FixedPointColumn(2).check_decimals(samples).all()
 
 
 def test_unbounded_zero_digit_round_has_lazy_atomic_pushforward():
@@ -239,6 +239,38 @@ def test_round_fixed_point_boundary_atoms_follow_ties_to_even():
 
     np.testing.assert_allclose(rounded.pmf([0.0, 0.01, 0.02]), [0.4, 0.0, 0.6])
     np.testing.assert_allclose(rounded.cdf([0.0, 0.01, 0.02]), [0.4, 0.4, 1.0])
+
+
+@pytest.mark.parametrize('digits', [0, 1, -1])
+@pytest.mark.parametrize('integer_output', [False, True])
+def test_rounded_cdf_midpoint_atoms_between_grid_points_and_batched_queries(digits, integer_output):
+    h = 10. ** -digits
+    source = FiniteOrderedSupportDistribution(
+        d.FiniteOrderedColumn(np.array([-1.5, -.5, .5, 1.5]) * h),
+        np.array([[.1, .2, .3, .4], [.4, .3, .2, .1]]),
+    )
+    if integer_output:
+        _, transform = d.FixedPointColumn(digits, -2*h, 2*h).transform.to_int().unpack()
+        step = 1.
+    else:
+        _, transform = d.FloatingPointColumn(-2*h, 2*h).transform.round(digits).unpack()
+        step = h
+    rounded = transform.pushforward_distribution(source)
+
+    queries = step * np.array([-np.inf, -3., -2., -1., 0., .25, 1., 2., 3., np.inf, np.nan])
+    expected = np.array([
+        [0., 0.], [0., 0.], [.1, .4], [.1, .4], [.6, .9], [.6, .9],
+        [.6, .9], [1., 1.], [1., 1.], [1., 1.], [np.nan, np.nan],
+    ])
+    np.testing.assert_allclose(rounded.cdf(queries[:, None]), expected)
+    np.testing.assert_allclose(rounded.cdf(0.), [.6, .9])
+    if integer_output:
+        np.testing.assert_allclose(rounded.cdf(np.array([[-1e-6], [1e-6]])), [[.1, .4], [.6, .9]])
+    else:
+        tolerance = rounded.domain.rtol * step + rounded.domain.atol
+        np.testing.assert_allclose(
+            rounded.cdf(np.array([[-.5], [.5]]) * tolerance), [[.6, .9], [.6, .9]],
+        )
 
 
 def test_round_pullback_uniformly_dequantizes_atomic_distribution():
