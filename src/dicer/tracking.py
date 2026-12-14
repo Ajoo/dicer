@@ -825,7 +825,8 @@ class FrameDescriptor(Descriptor):
 
     def __call__(self, name=None, *,
                  pattern=None,
-                 continuous=None, ordered=None, nullable=None, bounded=None,
+                 generic=None, continuous=None, ordered=None, nullable=None,
+                 bounded=None,
                  bounded_left=None, bounded_right=None, finite=None,
                  min_cardinality=None, max_cardinality=None,
                  min_decimals=None, max_decimals=None,
@@ -840,6 +841,8 @@ class FrameDescriptor(Descriptor):
         pattern : str, optional
             Explicit shell-style wildcard pattern (always treated as a pattern
             regardless of content).
+        generic : bool, optional
+            If given, select only columns where ``is_generic`` matches.
         continuous : bool, optional
             If given, select only columns where ``is_continuous`` matches.
         ordered : bool, optional
@@ -879,6 +882,7 @@ class FrameDescriptor(Descriptor):
         if pattern is not None:
             new_filters.append(NameFilter(pattern))
         for prop, val in [
+            ('generic', generic),
             ('continuous', continuous),
             ('ordered', ordered),
             ('nullable', nullable),

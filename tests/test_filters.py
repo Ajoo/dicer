@@ -8,6 +8,7 @@ from dicer import Frame, FrameTracker
 from dicer.domain import (
     FloatingPointColumn,
     FixedPointColumn,
+    GenericColumn,
     IntegerColumn,
     FiniteOrderedColumn,
     FiniteUnorderedColumn,
@@ -48,6 +49,15 @@ class TestBoolPropertyFilter:
         col = FloatingPointColumn()
         f = BoolPropertyFilter('continuous', False)
         assert f.matches('x', col) is False
+
+    def test_is_generic(self):
+        generic = GenericColumn(np.dtype('O'))
+        numeric = FloatingPointColumn()
+
+        assert BoolPropertyFilter('generic', True).matches('x', generic) is True
+        assert BoolPropertyFilter('generic', True).matches('x', numeric) is False
+        assert BoolPropertyFilter('generic', False).matches('x', generic) is False
+        assert BoolPropertyFilter('generic', False).matches('x', numeric) is True
 
     def test_no_match_property_absent(self):
         from dicer.domain import GenericColumn
@@ -242,6 +252,20 @@ class TestFrameAssumeNumericFilter:
 # ── Integration: FrameInferences ──────────────────────────────────────────────
 
 class TestFrameInferences:
+
+    def test_infer_generic_columns_to_categorical(self):
+        ft = FrameTracker.from_dataframe(pd.DataFrame({
+            'color': ['blue', 'red', 'blue'],
+            'shape': ['circle', 'square', 'circle'],
+            'value': [1, 2, 3],
+        }))
+
+        inferred = ft.infer(generic=True).to_categorical()
+        domain = inferred.unpack('domain')
+
+        assert isinstance(domain['color'].dtype, pd.CategoricalDtype)
+        assert isinstance(domain['shape'].dtype, pd.CategoricalDtype)
+        assert domain['value'] == IntegerColumn()
 
     def test_infer_nonnegative_continuous_only(self):
         ft = FrameTracker.from_dataframe(pd.DataFrame({

@@ -54,6 +54,7 @@ def _is_pandas_nullable_dtype(dtype) -> bool:
 class Column:
     cardinality: ClassVar[int] = -1
     ordered: ClassVar[bool]
+    is_generic: ClassVar[bool] = False
     dtype = None
     event_shape: ClassVar[tuple[int, ...]] = ()
     missing_value = _NO_MISSING
@@ -452,6 +453,7 @@ class FixedPointColumn(FinitePrecisionMixin, ContinuousColumn):
     
 
 class GenericColumn(Column):
+    is_generic: ClassVar[bool] = True
 
     def __init__(self, dtype):
         self.dtype = dtype
