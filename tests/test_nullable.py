@@ -5,6 +5,7 @@ import pytest
 from dicer import Column, FrameTracker
 from dicer import domain as d
 from dicer.missing import propagate_missing, with_missing
+from dicer.stats import Delta
 from dicer.tracking import ColumnTracker
 from dicer.transform.missing import (
     FillMissing,
@@ -695,11 +696,12 @@ def test_nullable_filter_uses_domain_flag_not_observed_null_count():
     assert fit.data['with_nan'].tolist() == [1.0, 0.0]
 
 
-def test_fill_missing_distribution_pullback_is_unsupported():
+def test_fill_missing_distribution_transport_is_identity_on_observed_values():
     transformation = FillMissing(
         with_missing(d.IntegerColumn(), -1),
         0,
     )
+    distribution = Delta(d.IntegerColumn(), 2)
 
-    with pytest.raises(NotImplementedError, match='pullback'):
-        transformation.pullback_distribution(object())
+    assert transformation.pushforward_distribution(distribution) is distribution
+    assert transformation.pullback_distribution(distribution) is distribution

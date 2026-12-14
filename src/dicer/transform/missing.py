@@ -178,6 +178,14 @@ class FillMissing(Transformation):
             self.fill_value,
         )
 
+    def pushforward_distribution(self, distribution):
+        """Return the unchanged distribution over observed input values."""
+        return distribution
+
+    def pullback_distribution(self, distribution, **options):
+        """Return the unchanged distribution over observed output values."""
+        return distribution
+
     @property
     def output_domain(self):
         return self.input_domain.observed.with_value(self.fill_value)
