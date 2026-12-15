@@ -42,7 +42,7 @@ fit = (
     FrameTracker.from_dataframe(train)
     .assume["income"].nonnegative()
     .infer["income"].fixed_point()                       # detects cents: 2 decimals
-    .infer["income"].quantile_discretize(32, right_tail_distribution="genpareto")
+    .infer["income"].quantile_discretize(32, right_tail="genpareto")
     .assume["occupancy"].ge(0.0)
     .assume["occupancy"].le(1.0)
     .transform["occupancy"].logit()
@@ -296,7 +296,7 @@ missingness reconstruction model.
 
 ```python
 .infer["income"].fixed_point()
-.infer["income"].quantile_discretize(32, right_tail_distribution="genpareto")
+.infer["income"].quantile_discretize(32, right_tail="genpareto")
 ```
 
 `fixed_point()` looks for the smallest number of decimal places that explains
@@ -304,17 +304,40 @@ the data. Here it finds 2, and `income` becomes a fixed-point domain. From then 
 validation rejects values like `1.234`, and pulled-back distributions put their mass on the
 0.01 grid.
 
+Fixed-point bounds are stored as integer lattice indices and exposed as their
+corresponding decimal values. Values and bounds within `rtol * precision + atol`
+of a lattice point are treated as that point. Bounds outside this tolerance
+round inward: at one decimal place, `[0.31, 0.79]` becomes `[0.4, 0.7]`. Validation checks precision
+and compares lattice indices, so floating representations such as `0.3` and
+`0.1 + 0.2` are accepted at the same endpoint.
+
 `quantile_discretize(32, ...)` puts the interior bin edges at empirical
 quantiles. It then chooses a reconstruction distribution for each end:
 
 - The **left** side is bounded at 0 by the earlier assumption, so the default is a
-  uniform tail.
+  uniform reconstruction within its bins.
 - The **right** side is unbounded, and here we ask for a generalized Pareto tail.
-  It is fitted to the training data and gets at least 5% of the probability mass
-  by default (`min_prob_right_tail`).
+  Its fitting region contains at least 5% of the training observations by default
+  (`min_prob_right_tail`); predicted bin probabilities determine its final mass.
+
+Each side defaults to `left_bound="assume"` / `right_bound="assume"`: finite
+fitted endpoints become domain bounds. `"keep"` requires the original endpoint.
+Automatic tails recognize sufficiently large boundary atoms and reconstruct them as clipping
+points. Interior spike detection is opt-in with `interior_atoms=True`.
+Explicit `"clipped"`, `"clipped_normal"`, and `"clipped_genpareto"` modes also
+apply `min_boundary_atom_prob` (default `1 / num_bins`); below it, they fit
+uniform, normal, or generalized Pareto tails respectively. Set this threshold
+to zero to force a boundary atom.
 
 The output is an integer column in `[0..31]`. The fitted `Digitize`
 transformation keeps the bin edges and the tail models.
+
+Integer `quantile_discretize` uses the same `left_tail` / `right_tail` and
+`left_bound` / `right_bound` arguments, with `"assume"` as the bound default.
+Its tail families are `"uniform"`, `"empirical"`, and `"genpareto"`; `"auto"`
+selects uniform on bounded sides and GPD on unbounded sides. A zero minimum
+tail probability disables that tail; on an unbounded side, this requires
+`"assume"` and uses the observed extreme as the bound.
 
 Other inferences include `lb`/`ub` (empirical or Pareto-extrapolated bounds),
 `standardize`, `min_max_scale`, `clip`, `to_quantiles`, and categorical encoders
