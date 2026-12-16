@@ -798,10 +798,9 @@ class AtomizingTransformation(Transformation):
 class FloatingPointTransformations(ColumnTransformations):
 
     def _inverse_projection(self, other_domain):
-        input_domain = self.domain.observed
         assert isinstance(other_domain, d.FloatingPointColumn)
         assert np.allclose(
-            [input_domain.lb, input_domain.ub],
+            [self.domain.lb, self.domain.ub],
             [other_domain.lb, other_domain.ub],
             rtol=1e-12,
             atol=1e-15,
