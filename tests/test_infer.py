@@ -521,6 +521,7 @@ class TestQuantileDiscretize:
         transform = (
             FloatingPointColumn(-10, 10).infer.quantile_discretize(
                 16, left_tail='uniform', right_tail='uniform',
+                min_prob_left_tail=.1, min_prob_right_tail=.1,
                 left_bound=bound, right_bound=bound, data=values,
             ).finish().transformation
         )
@@ -530,6 +531,105 @@ class TestQuantileDiscretize:
         expected_domain = (-2, 2) if bound == 'assume' else (-10, 10)
         assert (transform.input_domain.lb, transform.input_domain.ub) == expected_domain
         np.testing.assert_array_equal(reconstructed.cdf([-11., 11.]), [0., 1.])
+
+    @pytest.mark.parametrize('domain, bound', [
+        (FloatingPointColumn(-10, 10), 'keep'),
+        (FloatingPointColumn(-10, 10), 'assume'),
+        (FloatingPointColumn(), 'assume'),
+        (FixedPointColumn(1), 'assume'),
+    ])
+    @pytest.mark.parametrize('mode', [
+        'auto', 'uniform', 'normal', 'genpareto',
+        'clipped', 'clipped_normal', 'clipped_genpareto',
+    ])
+    def test_zero_tail_probabilities_produce_one_uniform_piece(self, domain, bound, mode, monkeypatch):
+        monkeypatch.setattr('dicer.infer.continuous._fit_quantile_tail',
+                            lambda *args: pytest.fail('A disabled tail must not be fitted.'))
+        values = np.arange(-20, 21) / 10
+        transform = domain.infer.quantile_discretize(
+            16, left_tail=mode, right_tail=mode,
+            min_prob_left_tail=0., min_prob_right_tail=0., min_boundary_atom_prob=.1,
+            left_bound=bound, right_bound=bound, data=values,
+        ).finish().transformation
+        expected_bounds = (-10, 10) if domain.is_bounded else (-2, 2)
+        assert transform.input_domain == domain.with_new_bounds(*expected_bounds)
+        inverse = transform.inverse
+        if isinstance(inverse, ConfigurableSeriesTransformation):
+            inverse = inverse.resolve(fixed_point=False)
+        np.testing.assert_array_equal(inverse.piece_bins, [0, transform.output_domain.cardinality])
+        assert inverse.piece_distributions == [None]
+        _, reconstructed = reconstructed_marginal(transform, values)
+        np.testing.assert_allclose(reconstructed.support(), expected_bounds)
+
+    def test_uniform_default_zero_probabilities_do_not_create_tail_pieces(self):
+        transform = FloatingPointColumn().infer.quantile_discretize(
+            16, left_tail='uniform', right_tail='uniform', data=np.linspace(-2., 2., 400),
+        ).finish().transformation
+        assert transform.input_domain == FloatingPointColumn(-2, 2)
+        np.testing.assert_array_equal(transform.inverse.piece_bins, [0, 16])
+        assert transform.inverse.piece_distributions == [None]
+
+    def test_zero_tail_probabilities_on_constant_data_reconstruct_one_point(self):
+        values = np.full(100, 3.)
+        transform = FloatingPointColumn().infer.quantile_discretize(
+            8, left_tail='normal', right_tail='genpareto',
+            min_prob_left_tail=0., min_prob_right_tail=0., data=values,
+        ).finish().transformation
+        assert transform.input_domain == FloatingPointColumn(3, 3)
+        np.testing.assert_array_equal(transform.bins, [3., 3.])
+        np.testing.assert_array_equal(transform.inverse.piece_bins, [0, 1])
+        assert transform.inverse.piece_distributions == [None]
+        _, reconstructed = reconstructed_marginal(transform, values)
+        assert reconstructed.pmf(3.) == 1.
+
+    @pytest.mark.parametrize('left', [False, True])
+    def test_zero_tail_probability_disables_only_its_side(self, left):
+        values = np.linspace(-2., 2., 400)
+        transform = FloatingPointColumn().infer.quantile_discretize(
+            16, left_tail='normal' if left else 'genpareto',
+            right_tail='genpareto' if left else 'normal',
+            min_prob_left_tail=0. if left else .2,
+            min_prob_right_tail=.2 if left else 0.,
+            left_bound='assume' if left else 'keep',
+            right_bound='keep' if left else 'assume', data=values,
+        ).finish().transformation
+        assert transform.input_domain == (
+            FloatingPointColumn(-2) if left else FloatingPointColumn(upper_bound=2)
+        )
+        assert len(transform.inverse.piece_distributions) == 2
+        assert transform.inverse.piece_distributions[0 if left else -1] is None
+        assert transform.inverse.piece_distributions[-1 if left else 0] is not None
+        split = transform.inverse.piece_bins[1]
+        codes = transform(values)
+        assert np.mean(codes >= split if left else codes < split) >= .2
+
+    @pytest.mark.parametrize('left', [False, True])
+    @pytest.mark.parametrize('mode', ['auto', 'uniform', 'normal', 'genpareto'])
+    def test_zero_tail_probability_cannot_keep_an_unbounded_side(self, left, mode):
+        side = 'left' if left else 'right'
+        options = {f'{side}_tail': mode, f'min_prob_{side}_tail': 0., f'{side}_bound': 'keep'}
+        with pytest.raises(ValueError, match=f"{side}_bound='assume'"):
+            FloatingPointColumn().infer.quantile_discretize(
+                16, data=np.linspace(-2., 2., 400), **options,
+            )
+
+    @pytest.mark.parametrize('reflect', [False, True])
+    @pytest.mark.parametrize('mode', ['auto', 'clipped', 'clipped_normal', 'clipped_genpareto'])
+    def test_zero_tail_probabilities_preserve_boundary_atoms(self, reflect, mode, monkeypatch):
+        monkeypatch.setattr('dicer.infer.continuous._fit_quantile_tail',
+                            lambda *args: pytest.fail('A disabled tail must not be fitted.'))
+        values = np.r_[np.zeros(100), np.linspace(.1, 10., 100)]
+        if reflect:
+            values = -values
+        transform = FloatingPointColumn().infer.quantile_discretize(
+            16, left_tail='uniform' if reflect else mode,
+            right_tail=mode if reflect else 'uniform',
+            min_prob_left_tail=0., min_prob_right_tail=0., data=values,
+        ).finish().transformation
+        np.testing.assert_array_equal(transform.inverse.piece_bins, [0, 16])
+        assert transform.inverse.piece_distributions == [None]
+        _, reconstructed = reconstructed_marginal(transform, values)
+        assert reconstructed.pmf(0.) == .5
 
     @pytest.mark.parametrize('reflect', [False, True])
     @pytest.mark.parametrize('bound', ['assume', 'keep'])
@@ -861,7 +961,7 @@ class TestQuantileDiscretize:
         {'left_tail': None},
         {'left_tail': 'uniform', 'left_bound': 'keep'},
         {'left_tail': 'clipped', 'left_bound': 'keep'},
-        {'left_tail': 'normal', 'min_prob_left_tail': 0},
+        {'left_tail': 'normal', 'min_prob_left_tail': 0, 'left_bound': 'keep'},
         {'left_tail': 'invalid'},
         {'interior_atoms': [0.]},
     ])

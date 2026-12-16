@@ -164,22 +164,16 @@ def _descriptor_domain(domain_or_tracker):
 
 def _assumptions_for(domain_or_tracker):
     descriptor_domain = _descriptor_domain(domain_or_tracker)
-    if isinstance(descriptor_domain, Column):
-        descriptor_domain = descriptor_domain.observed
     return descriptor_domain._Assumptions(domain_or_tracker)
 
 
 def _transformations_for(domain_or_tracker):
     descriptor_domain = _descriptor_domain(domain_or_tracker)
-    if isinstance(descriptor_domain, Column):
-        descriptor_domain = descriptor_domain.observed
     return descriptor_domain._Transformations(domain_or_tracker)
 
 
 def _inferences_for(domain_or_tracker):
     descriptor_domain = _descriptor_domain(domain_or_tracker)
-    if isinstance(descriptor_domain, Column):
-        descriptor_domain = descriptor_domain.observed
     return descriptor_domain._Inferences(domain_or_tracker)
 
 
