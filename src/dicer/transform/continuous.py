@@ -817,20 +817,23 @@ class FloatingPointTransformations(ColumnTransformations):
 
         piece_bins partitions codes from zero to the number of bins. Each
         piece uses its supplied distribution, or uniform reconstruction for
-        None. Omitting both arguments creates one uniform piece.
+        None. Omitting both arguments creates a uniform inverse on bounded
+        domains, and only the forward transformation on unbounded domains.
         """
         bins = np.asarray(bins)
         domain.check_dtype(bins.dtype)
         bins = np.r_[domain.lb, bins, domain.ub]
 
+        digitize = FinitePrecisionDigitize if hasattr(domain, 'precision') else Digitize
+        t = digitize(domain, bins)
         num_bins = bins.size - 1
         if piece_bins is None and piece_distributions is None:
+            if not domain.is_bounded:
+                return t
             piece_bins, piece_distributions = [0, num_bins], [None]
         elif piece_bins is None or piece_distributions is None:
             raise ValueError('Supply both piece_bins and piece_distributions.')
 
-        digitize = FinitePrecisionDigitize if hasattr(domain, 'precision') else Digitize
-        t = digitize(domain, bins)
         t_inv = ContinuousInverseDigitize(
             t.output_domain,
             bins,
