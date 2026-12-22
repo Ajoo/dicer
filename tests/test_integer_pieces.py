@@ -202,13 +202,16 @@ def test_single_bin_quantiles_fit_the_requested_tail(left, family, bound):
 @pytest.mark.parametrize('num_bins', [2, 10])
 def test_constant_quantiles_reject_overlapping_tails(num_bins):
     with pytest.raises(ValueError, match='overlap'):
-        IntegerColumn().infer.quantile_discretize(num_bins, data=np.full(20, 3))
+        IntegerColumn().infer.quantile_discretize(
+            num_bins, left_tail='auto', right_tail='auto', data=np.full(20, 3),
+        )
 
 
-def test_constant_quantiles_with_explicitly_disabled_tails_and_assumed_bounds():
+@pytest.mark.parametrize('options', [{}, {'left_tail': None, 'right_tail': None},
+                                     {'left_tail': 'uniform', 'right_tail': 'uniform'}])
+def test_constant_quantiles_with_uniform_tails(options):
     t = IntegerColumn().infer.quantile_discretize(
-        10, data=np.full(20, 3), min_prob_left_tail=0., min_prob_right_tail=0.,
-        left_bound='assume', right_bound='assume',
+        10, data=np.full(20, 3), **options,
     ).finish().transformation
     assert t.input_domain == IntegerColumn(3, 3)
     assert t.inverse.piece_distributions == [None]
