@@ -270,9 +270,10 @@ class FloatingPointInferences(ColumnInferences):
     @I
     def quantile_discretize(
         domain, vals, num_bins,
-        left_tail='auto', right_tail='auto',
+        left_tail=None, right_tail=None,
         min_prob_left_tail=None, min_prob_right_tail=None,
         *,
+        inverse=True,
         left_bound='assume', right_bound='assume',
         interior_atoms=False,
         min_boundary_atom_prob=None, min_interior_atom_prob=None,
@@ -284,30 +285,38 @@ class FloatingPointInferences(ColumnInferences):
         ----------
         num_bins : int
             Total bin budget, including atom bins and intervening intervals.
+            Raises if the atoms and intervening intervals exceed the budget.
         left_tail, right_tail : str or None, optional
-            'auto' detects a boundary atom, otherwise uses ordinary uniform
-            bins on bounded sides and a normal tail on unbounded sides.
-            Explicit modes are 'uniform', 'normal', 'genpareto', 'clipped',
-            'clipped_normal', and 'clipped_genpareto'. Clipped modes add an
-            atom when its observed mass meets min_boundary_atom_prob;
-            otherwise they use uniform, normal, or genpareto respectively.
-            None requires a finite declared bound and uses ordinary uniform
-            reconstruction.
+            Defaults to None for uniform reconstruction without boundary atoms.
+            'auto' uses uniform reconstruction on bounded sides and normal
+            tails on unbounded sides. 'clipped', 'clipped_auto', 'clipped_normal'
+            and 'clipped_genpareto' add a boundary atom when its observed mass
+            meets min_boundary_atom_prob. The atom bounds that side before
+            choosing the reconstruction family. With 'keep', clipped modes
+            require a finite bound and any inferred atom must coincide with it.
+            None and 'uniform' use ordinary uniform reconstruction, ignoring
+            the tail probability. Normal and GPD modes fit tail pieces.
         min_prob_left_tail, min_prob_right_tail : float or None, optional
             Minimum fraction of all observations in the tail region, including
             atoms. Defaults to 0.05 for parametric modes and zero otherwise.
             Zero disables that tail region and its fit, preserving atom bins.
             An unbounded side then requires 'assume' and uses its observed
-            extreme as the bound.
+            extreme as the bound when an inverse is requested.
+        inverse : bool, optional
+            Fit reconstruction models, default True. False fits only bins
+            and atoms, retaining unbounded sides unless clipped. A bounded
+            domain still gets a uniform inverse without fitting.
         left_bound, right_bound : {'assume', 'keep'}, optional
             'assume' declares finite fitted endpoints as domain bounds.
+            Uniform reconstruction tightens to the observed extreme, even
+            when the declared bound is finite.
             'keep' requires the declared endpoints exactly; incompatible
             explicit tail modes raise. Defaults to 'assume'.
         interior_atoms : bool or array-like, optional
             Detect interior spikes when True, or use explicit interior values.
             Observed extremes are controlled by the tail modes.
         min_boundary_atom_prob : float or None, optional
-            Clipping-atom threshold for auto and clipped modes; defaults to
+            Clipping-atom threshold for clipped modes; defaults to
             1 / num_bins. Set to zero to force an atom in clipped modes.
         min_interior_atom_prob : float or None, optional
             Interior detection threshold; defaults to 2 / (num_bins - 1).
@@ -328,83 +337,69 @@ class FloatingPointInferences(ColumnInferences):
         if not np.isscalar(min_atom_ratio) or not np.isfinite(min_atom_ratio) or min_atom_ratio < 1:
             raise ValueError('min_atom_ratio must be finite and at least one.')
 
-        declared = [domain.lb, domain.ub]
-        model_bounds = declared.copy()
+        model_bounds = [domain.lb, domain.ub]
         precision = getattr(domain, 'precision', None)
         keys = vals if precision is None else domain._to_indices(vals)
         unique_keys, first, counts = np.unique(keys, return_index=True, return_counts=True)
         candidates = vals[first]
-        prominent = (
-            np.ones(counts.size, dtype=bool) if precision is None
-            else _infer_fixed_point_atoms(unique_keys, counts, 0, min_atom_ratio)
-        )
         boundary_atoms = counts[[0, -1]] >= min_boundary_atom_prob * vals.size
         extremes = np.array([vals.min(), vals.max()], dtype=float)
         if precision is not None:
             extremes = domain.snap_to_grid(extremes)
-        modes = [left_tail, right_tail]
+        families = [left_tail, right_tail]
         bounds = [left_bound, right_bound]
         probabilities = [min_prob_left_tail, min_prob_right_tail]
-        clipped = []
+        clipped = np.zeros(2, dtype=bool)
         allowed = (
             'auto', 'uniform', 'normal', 'genpareto', 'clipped',
-            'clipped_normal', 'clipped_genpareto',
+            'clipped_auto', 'clipped_normal', 'clipped_genpareto',
         )
         for side in (0, 1):
             if bounds[side] not in ('assume', 'keep'):
                 raise ValueError("Bound modes must be 'assume' or 'keep'.")
-            mode = modes[side]
+            mode = families[side]
             if mode is not None:
                 if not isinstance(mode, str) or mode.lower() not in allowed:
                     raise ValueError(f'Unsupported tail mode: {mode!r}.')
                 mode = mode.lower()
-            coincides = (
-                extremes[side] == declared[side] if precision is None
-                else np.rint(extremes[side] / precision) == np.rint(declared[side] / precision)
-            )
-            if mode == 'auto':
-                if (
-                    boundary_atoms[side] and prominent[0 if side == 0 else -1]
-                    and (bounds[side] != 'keep' or coincides)
-                ):
-                    mode = 'clipped'
-                else:
-                    mode = None if np.isfinite(declared[side]) else 'normal'
-            if mode is not None and mode.startswith('clipped') and not boundary_atoms[side]:
+            if mode and mode.startswith('clipped'):
+                if bounds[side] == 'keep' and not np.isfinite(model_bounds[side]):
+                    raise ValueError('A clipped tail requires a finite kept domain bound.')
+                clipped[side] = boundary_atoms[side]
+                if clipped[side] and bounds[side] == 'keep':
+                    coincides = (
+                        extremes[side] == model_bounds[side] if precision is None
+                        else domain._to_indices(extremes[side]) == domain._to_indices(model_bounds[side])
+                    )
+                    if not coincides:
+                        raise ValueError('A clipped tail must coincide with its kept domain bound.')
+                    extremes[side] = model_bounds[side]
+                if clipped[side]:
+                    model_bounds[side] = extremes[side]
                 mode = 'uniform' if mode == 'clipped' else mode.removeprefix('clipped_')
-            is_clipped = mode is not None and mode.startswith('clipped')
-            if bounds[side] == 'keep' and is_clipped:
-                if not coincides:
-                    raise ValueError('A clipped tail must coincide with its kept domain bound.')
-                extremes[side] = declared[side]
-            if mode is None and not np.isfinite(declared[side]):
-                raise ValueError('A None tail requires a finite declared bound.')
+            if mode == 'auto':
+                mode = 'uniform' if np.isfinite(model_bounds[side]) else 'normal'
+            family = None if mode == 'uniform' else mode
             probability = probabilities[side]
             if probability is None:
-                probability = 0.05 if mode in (
-                    'normal', 'genpareto', 'clipped_normal', 'clipped_genpareto',
-                ) else 0.0
+                probability = 0.05 if family is not None else 0.0
             _validate_tail_probability(probability)
-            if is_clipped:
-                model_bounds[side] = extremes[side]
-            if probability == 0 and not np.isfinite(model_bounds[side]):
-                if bounds[side] == 'keep':
+            probabilities[side] = probability if inverse and family is not None else 0.0
+            families[side] = family
+            if inverse and not probabilities[side]:
+                if bounds[side] == 'assume':
+                    model_bounds[side] = extremes[side]
+                elif not np.isfinite(model_bounds[side]):
                     argument = 'left_bound' if side == 0 else 'right_bound'
                     raise ValueError(
-                        f"Zero tail probability on an unbounded side requires {argument}='assume'."
+                        f"Uniform reconstruction on an unbounded side requires {argument}='assume'."
                     )
-                model_bounds[side] = extremes[side]
-            if mode == 'uniform' and bounds[side] == 'keep' and not np.isfinite(declared[side]):
-                raise ValueError('Uniform reconstruction requires a finite kept bound.')
-            probabilities[side] = None if mode is None else probability
-            modes[side] = mode
-            clipped.append(is_clipped)
 
         if isinstance(interior_atoms, (bool, np.bool_)):
-            selected = (
-                prominent & (counts >= min_interior_atom_prob * vals.size)
-                if interior_atoms else np.zeros(counts.size, dtype=bool)
-            )
+            min_count = min_interior_atom_prob * vals.size
+            selected = (counts >= min_count) & interior_atoms
+            if interior_atoms and precision is not None:
+                selected = _infer_fixed_point_atoms(unique_keys, counts, min_count, min_atom_ratio)
             selected[[0, -1]] = False
             interior = candidates[selected]
         else:
@@ -427,62 +422,58 @@ class FloatingPointInferences(ColumnInferences):
             np.unique(np.r_[model_bounds[0], atom_values, model_bounds[1]]), atom_values,
         ])
         edges = _quantile_edges(continuous_vals, mandatory, num_bins)
-        digitize = Digitize if precision is None else FinitePrecisionDigitize
-        binning = digitize(domain.with_new_bounds(*model_bounds), edges)
-        # A constant clipped variable has one atomic bin and no tail regions.
-        left_stop, right_start = (
-            (0, 1) if all(clipped) and unique_keys.size == 1
-            else _tail_split(binning, vals, probabilities)
-        )
 
-        fitted = [None, None]
-        for side in (0, 1):
-            mode = modes[side]
-            if not probabilities[side] or mode == 'clipped':
-                continue
-            start = int(clipped[0]) if side == 0 else right_start
-            stop = left_stop if side == 0 else edges.size - 1 - int(clipped[1])
-            if start >= stop:
-                continue
-            threshold = edges[stop] if side == 0 else edges[start]
-            samples = continuous_vals[
-                continuous_vals < threshold if side == 0 else continuous_vals >= threshold
+        piece_bins, distributions = None, None
+        if continuous_vals.size and any(probabilities):
+            digitize = Digitize if precision is None else FinitePrecisionDigitize
+            binning = digitize(domain.with_new_bounds(*model_bounds), edges)
+            left_stop, right_start = _tail_split(binning, vals, probabilities)
+
+            fitted = [None, None]
+            for side in (0, 1):
+                if not probabilities[side]:
+                    continue
+                start = int(clipped[0]) if side == 0 else right_start
+                stop = left_stop if side == 0 else edges.size - 1 - int(clipped[1])
+                if start >= stop:
+                    continue
+                threshold = edges[stop] if side == 0 else edges[start]
+                samples = continuous_vals[
+                    continuous_vals < threshold if side == 0 else continuous_vals >= threshold
+                ]
+                if not samples.size and clipped[side]:
+                    continue  # The selected region consists only of atoms and gaps.
+                sign = -1 if side == 0 else 1
+                tail = _fit_quantile_tail(
+                    sign * samples, sign * threshold, families[side],
+                    sign * model_bounds[side], bounds[side] == 'keep' or clipped[side],
+                )
+                fitted[side] = ReflectedDistribution(tail) if side == 0 else tail
+                model_bounds[side] = (
+                    extremes[side] if clipped[side] else fitted[side].support()[side]
+                )
+
+            num_intervals = edges.size - 1
+            pieces = [
+                (0, left_stop, fitted[0]),
+                (left_stop, right_start, None),
+                (right_start, num_intervals, fitted[1]),
             ]
-            if not samples.size and clipped[side]:
-                continue  # The selected region consists only of atoms and gaps.
-            sign = -1 if side == 0 else 1
-            family = mode.removeprefix('clipped_')
-            tail = _fit_quantile_tail(
-                sign * samples, sign * threshold, family,
-                sign * model_bounds[side], bounds[side] == 'keep' or clipped[side],
-            )
-            fitted[side] = ReflectedDistribution(tail) if side == 0 else tail
-            model_bounds[side] = (
-                extremes[side] if clipped[side] else fitted[side].support()[side]
-            )
+            piece_bins, distributions = [0], []
+            for start, stop, distribution in pieces:
+                if start < stop:
+                    if distributions and distribution is distributions[-1]:
+                        piece_bins[-1] = stop
+                    else:
+                        piece_bins.append(stop)
+                        distributions.append(distribution)
 
         for side in (0, 1):
             if bounds[side] == 'assume' and np.isfinite(model_bounds[side]):
-                endpoint = model_bounds[side]
                 domain = (
-                    domain.assume.ge(endpoint) if side == 0
-                    else domain.assume.le(endpoint)
+                    domain.assume.ge(model_bounds[side]) if side == 0
+                    else domain.assume.le(model_bounds[side])
                 )
-
-        num_intervals = edges.size - 1
-        pieces = [
-            (0, left_stop, fitted[0]),
-            (left_stop, right_start, None),
-            (right_start, num_intervals, fitted[1]),
-        ]
-        piece_bins, distributions = [0], []
-        for start, stop, distribution in pieces:
-            if start < stop:
-                if distributions and distribution is distributions[-1]:
-                    piece_bins[-1] = stop
-                else:
-                    piece_bins.append(stop)
-                    distributions.append(distribution)
         return domain.transform.digitize(
             edges[1:-1], piece_bins=piece_bins, piece_distributions=distributions,
         )
@@ -671,12 +662,6 @@ def infer_normal_tail(tail_vals, threshold, left=False):
 
 def _fit_quantile_tail(values, threshold, family, upper, keep):
     """Fit a right-hand reconstruction law; callers reflect left-hand data."""
-    if family == 'uniform':
-        endpoint = upper if keep else np.max(values)
-        if not endpoint > threshold:
-            raise ValueError('A uniform tail requires distinct empirical endpoints.')
-        return as_distribution(uniform(threshold, endpoint - threshold))
-
     _validate_parametric_tail_sample(values, family)
     if family == 'normal':
         if np.isposinf(upper):

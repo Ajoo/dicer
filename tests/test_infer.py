@@ -467,9 +467,12 @@ class TestQuantileDiscretize:
         assert output.is_nullable
         np.testing.assert_allclose(np.bincount(result.unpack('data')), N / 10, rtol=0.3)
 
-    def test_auto_unbounded_uses_normal_five_percent_regions(self, normal_data):
+    @pytest.mark.parametrize('mode', ['normal', 'auto'])
+    def test_unbounded_parametric_modes_use_five_percent_regions(self, normal_data, mode):
         transform = (
-            FloatingPointColumn().infer.quantile_discretize(20, data=normal_data)
+            FloatingPointColumn().infer.quantile_discretize(
+                20, left_tail=mode, right_tail=mode, data=normal_data,
+            )
             .finish().transformation
         )
         inverse = transform.inverse
@@ -489,12 +492,12 @@ class TestQuantileDiscretize:
 
     @pytest.mark.parametrize('reflect', [False, True])
     def test_tail_fractions_cover_full_sample_with_ties(self, reflect):
-        values = np.repeat(np.arange(5, dtype=float), [30, 25, 10, 15, 20])
+        values = np.repeat(np.arange(7, dtype=float), [10, 10, 30, 25, 10, 15, 20])
         if reflect:
             values = -values
         transform = (
             FloatingPointColumn().infer.quantile_discretize(
-                10, left_tail='uniform', right_tail='uniform',
+                10, left_tail='normal', right_tail='normal',
                 min_prob_left_tail=.3, min_prob_right_tail=.2, data=values,
             ).finish().transformation
         )
@@ -507,7 +510,7 @@ class TestQuantileDiscretize:
         values = np.arange(14, dtype=float)
         transform = (
             FloatingPointColumn().infer.quantile_discretize(
-                20, left_tail='uniform', right_tail='uniform',
+                20, left_tail='normal', right_tail='normal',
                 min_prob_left_tail=.15, min_prob_right_tail=.15, data=values,
             ).finish().transformation
         )
@@ -516,20 +519,22 @@ class TestQuantileDiscretize:
         assert np.count_nonzero(transform(values) >= right_start) == 3
 
     @pytest.mark.parametrize('bound', ['assume', 'keep'])
-    def test_uniform_support_and_domain_policies(self, bound):
+    @pytest.mark.parametrize('mode', [None, 'uniform', 'auto'])
+    def test_uniform_reconstruction_uses_bound_policy(self, bound, mode):
         values = np.linspace(-2., 2., 400)
         transform = (
             FloatingPointColumn(-10, 10).infer.quantile_discretize(
-                16, left_tail='uniform', right_tail='uniform',
+                16, left_tail=mode, right_tail=mode,
                 min_prob_left_tail=.1, min_prob_right_tail=.1,
                 left_bound=bound, right_bound=bound, data=values,
             ).finish().transformation
         )
         _, reconstructed = reconstructed_marginal(transform, values)
-        expected = (-10, 10) if bound == 'keep' else (-2, 2)
+        expected = (-2, 2) if bound == 'assume' else (-10, 10)
         np.testing.assert_allclose(reconstructed.support(), expected)
-        expected_domain = (-2, 2) if bound == 'assume' else (-10, 10)
-        assert (transform.input_domain.lb, transform.input_domain.ub) == expected_domain
+        assert transform.input_domain == FloatingPointColumn(*expected)
+        np.testing.assert_array_equal(transform.inverse.piece_bins, [0, 16])
+        assert transform.inverse.piece_distributions == [None]
         np.testing.assert_array_equal(reconstructed.cdf([-11., 11.]), [0., 1.])
 
     @pytest.mark.parametrize('domain, bound', [
@@ -551,7 +556,7 @@ class TestQuantileDiscretize:
             min_prob_left_tail=0., min_prob_right_tail=0., min_boundary_atom_prob=.1,
             left_bound=bound, right_bound=bound, data=values,
         ).finish().transformation
-        expected_bounds = (-10, 10) if domain.is_bounded else (-2, 2)
+        expected_bounds = (-10, 10) if bound == 'keep' else (-2, 2)
         assert transform.input_domain == domain.with_new_bounds(*expected_bounds)
         inverse = transform.inverse
         if isinstance(inverse, ConfigurableSeriesTransformation):
@@ -614,7 +619,7 @@ class TestQuantileDiscretize:
             )
 
     @pytest.mark.parametrize('reflect', [False, True])
-    @pytest.mark.parametrize('mode', ['auto', 'clipped', 'clipped_normal', 'clipped_genpareto'])
+    @pytest.mark.parametrize('mode', ['clipped_auto', 'clipped', 'clipped_normal', 'clipped_genpareto'])
     def test_zero_tail_probabilities_preserve_boundary_atoms(self, reflect, mode, monkeypatch):
         monkeypatch.setattr('dicer.infer.continuous._fit_quantile_tail',
                             lambda *args: pytest.fail('A disabled tail must not be fitted.'))
@@ -670,7 +675,7 @@ class TestQuantileDiscretize:
         # Replay still clamps out-of-domain observations without validation.
         assert transform(1. if reflect else -1.) == atom_code
 
-    @pytest.mark.parametrize('mode', ['clipped', 'clipped_normal', 'clipped_genpareto'])
+    @pytest.mark.parametrize('mode', ['clipped', 'clipped_auto', 'clipped_normal', 'clipped_genpareto'])
     def test_boundary_atom_alone_covers_requested_tail_mass(self, mode):
         values = np.r_[np.zeros(100), np.linspace(.1, 10., 100)]
         transform = (
@@ -747,12 +752,13 @@ class TestQuantileDiscretize:
         values = np.r_[np.zeros(100), np.linspace(.1, 10., 100)]
         transform = (
             FloatingPointColumn(-1, 11).infer.quantile_discretize(
-                16, left_bound='keep', right_bound='keep', data=values,
+                16, left_tail='auto', right_tail='auto',
+                left_bound='keep', right_bound='keep', data=values,
             ).finish().transformation
         )
         assert transform.inverse.piece_distributions == [None]
 
-    @pytest.mark.parametrize('mode', ['clipped', 'clipped_normal', 'clipped_genpareto'])
+    @pytest.mark.parametrize('mode', ['clipped', 'clipped_auto', 'clipped_normal', 'clipped_genpareto'])
     @pytest.mark.parametrize('reflect', [False, True])
     @pytest.mark.parametrize('atom_probability', [None, .06, .05, 0.])
     def test_explicit_clipped_respects_boundary_atom_threshold(self, mode, reflect, atom_probability):
@@ -784,7 +790,7 @@ class TestQuantileDiscretize:
             np.testing.assert_allclose(reconstructed.cdf(np.linspace(-11., 11., 101)),
                                        expected.cdf(np.linspace(-11., 11., 101)))
 
-    @pytest.mark.parametrize('mode', ['clipped', 'clipped_normal', 'clipped_genpareto'])
+    @pytest.mark.parametrize('mode', ['clipped', 'clipped_auto', 'clipped_normal', 'clipped_genpareto'])
     def test_clipped_below_threshold_can_keep_a_different_declared_bound(self, mode):
         values = np.r_[np.zeros(10), np.linspace(.1, 10., 190)]
         transform = FloatingPointColumn(-1, 11).infer.quantile_discretize(
@@ -828,7 +834,7 @@ class TestQuantileDiscretize:
         ]
         transform = (
             FloatingPointColumn(-2, 2).infer.quantile_discretize(
-                16, left_tail='uniform', right_tail=None,
+                16, left_tail='normal', right_tail=None,
                 min_prob_left_tail=.4, interior_atoms=[0.], data=values,
             ).finish().transformation
         )
@@ -842,7 +848,7 @@ class TestQuantileDiscretize:
         values = np.repeat(np.arange(64, dtype=float), 10)
         transform = (
             FloatingPointColumn().infer.quantile_discretize(
-                64, interior_atoms=interior_atoms, data=values,
+                64, left_tail='clipped_auto', right_tail='clipped_auto', interior_atoms=interior_atoms, data=values,
             ).finish().transformation
         )
         assert transform.output_domain.cardinality <= 64
@@ -853,7 +859,7 @@ class TestQuantileDiscretize:
         values = np.repeat(np.arange(32, dtype=float), 10)
         transform = (
             FloatingPointColumn().infer.quantile_discretize(
-                64, interior_atoms=np.arange(1., 31.), data=values,
+                64, left_tail='clipped_auto', right_tail='clipped_auto', interior_atoms=np.arange(1., 31.), data=values,
             ).finish().transformation
         )
         assert transform.output_domain.cardinality == 63
@@ -862,7 +868,7 @@ class TestQuantileDiscretize:
         assert reconstructed.cdf(-1.) == 0.
         assert reconstructed.cdf(32.) == 1.
 
-    @pytest.mark.parametrize('mode', ['auto', 'clipped_normal', 'clipped_genpareto'])
+    @pytest.mark.parametrize('mode', ['clipped_auto', 'clipped_normal', 'clipped_genpareto'])
     def test_constant_data_reconstructs_as_one_atom(self, mode):
         values = np.full(100, 3.)
         transform = (
@@ -900,7 +906,9 @@ class TestQuantileDiscretize:
     def test_fixed_point_boundary_uses_zero_width_bin(self):
         values = np.r_[np.full(60, .3), np.tile(np.arange(4, 11) / 10, 5)]
         transform = (
-            FixedPointColumn(1, 0, 1).infer.quantile_discretize(12, data=values)
+            FixedPointColumn(1, 0, 1).infer.quantile_discretize(
+                12, left_tail='clipped_auto', right_tail='auto', data=values,
+            )
             .finish().transformation
         )
         assert transform.input_domain.lb == .3
@@ -934,7 +942,7 @@ class TestQuantileDiscretize:
         values = np.r_[np.full(60, .3), np.tile(np.arange(4, 11) / 10, 5)]
         transform = (
             FixedPointColumn(1).infer.quantile_discretize(
-                12, right_tail='uniform', data=values,
+                12, left_tail='clipped_auto', right_tail='uniform', data=values,
             ).finish().transformation
         )
         _, reconstructed = reconstructed_marginal(transform, values)
@@ -946,7 +954,7 @@ class TestQuantileDiscretize:
     def test_two_tails_can_meet_without_a_middle_piece(self):
         transform = (
             FloatingPointColumn().infer.quantile_discretize(
-                2, left_tail='uniform', right_tail='uniform',
+                2, left_tail='normal', right_tail='normal',
                 min_prob_left_tail=.5, min_prob_right_tail=.5,
                 data=np.linspace(-1., 1., 100),
             ).finish().transformation
@@ -958,7 +966,7 @@ class TestQuantileDiscretize:
         {'left_bound': 'invalid'},
         {'left_bound': 'infer'},
         {'right_bound': 'infer'},
-        {'left_tail': None},
+        {'left_tail': None, 'left_bound': 'keep'},
         {'left_tail': 'uniform', 'left_bound': 'keep'},
         {'left_tail': 'clipped', 'left_bound': 'keep'},
         {'left_tail': 'normal', 'min_prob_left_tail': 0, 'left_bound': 'keep'},

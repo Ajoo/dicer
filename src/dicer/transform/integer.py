@@ -417,7 +417,7 @@ class IntegerTransformations(ColumnTransformations):
     def digitize(
         input_domain, cuts, piece_bins=None, piece_distributions=None,
     ):
-        """Discretize with explicit reconstruction pieces, or one uniform piece."""
+        """Use explicit pieces, a bounded uniform inverse, or forward only."""
         cuts = np.asarray(cuts)
         if cuts.ndim != 1:
             raise ValueError('Integer digitization cuts must be one-dimensional.')
@@ -437,6 +437,8 @@ class IntegerTransformations(ColumnTransformations):
         forward = IntegerDigitize(input_domain, bins)
         num_bins = bins.size - 1
         if piece_bins is None and piece_distributions is None:
+            if not input_domain.is_bounded:
+                return forward
             piece_bins, piece_distributions = [0, num_bins], [None]
         elif piece_bins is None or piece_distributions is None:
             raise ValueError('Supply both piece_bins and piece_distributions.')

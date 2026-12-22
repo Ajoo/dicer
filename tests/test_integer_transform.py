@@ -263,7 +263,7 @@ def test_integer_digitize_requires_distribution_for_unbounded_fiber(
     match,
 ):
     with pytest.raises(ValueError, match=match):
-        input_domain.transform.digitize(cuts)
+        input_domain.transform.digitize(cuts, piece_bins=[0, 2], piece_distributions=[None])
 
 
 def test_integer_digitize_rejects_invalid_tail_distribution():
