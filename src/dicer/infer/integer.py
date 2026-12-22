@@ -148,13 +148,14 @@ class IntegerInferences(ColumnInferences):
     @I
     def quantile_discretize(
         domain, vals, num_bins,
-        left_tail='auto', right_tail='auto', middle_distribution='uniform',
+        left_tail=None, right_tail=None, middle_distribution='uniform',
         min_prob_left_tail=None, min_prob_right_tail=None,
         *, left_bound='assume', right_bound='assume',
         smoothing=0.5,
     ):
         """Fit integer quantile cuts and piecewise reconstruction laws.
 
+        Both tails default to None, an alias for uniform.
         Auto uses uniform on bounded sides and GPD on unbounded sides.
         Each bound policy is 'assume' (the default) or 'keep': assume
         declares that side's fitted endpoint as a domain bound, while keep
@@ -182,10 +183,12 @@ class IntegerInferences(ColumnInferences):
             (True, domain.lb, left_tail, min_prob_left_tail, left_bound),
             (False, domain.ub, right_tail, min_prob_right_tail, right_bound),
         ):
-            if name == 'auto':
+            if name is None:
+                name = 'uniform'
+            elif name == 'auto':
                 name = 'uniform' if np.isfinite(bound) else 'genpareto'
             if name not in ('uniform', 'empirical', 'genpareto'):
-                raise ValueError("Tail distribution must be 'auto', 'uniform', 'empirical', or 'genpareto'.")
+                raise ValueError("Tail distribution must be None, 'auto', 'uniform', 'empirical', or 'genpareto'.")
             if prob is None:
                 prob = 0.0 if name == 'uniform' else 0.05
             _validate_tail_probability(prob)
