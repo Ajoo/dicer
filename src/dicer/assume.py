@@ -1,4 +1,4 @@
-from math import floor, ceil, isfinite
+from math import floor, ceil
 
 from dicer import domain as d
 from dicer.tracking import register_assume, ColumnAssumptions, A
@@ -31,41 +31,8 @@ class FloatingPointAssumptions(ColumnAssumptions):
 
 
 @register_assume(d.FixedPointColumn)
-class FixedPointAssumptions(ColumnAssumptions):
-
-    def nonnegative(self):
-        return self.ge(0.)
-
-    def nonpositive(self):
-        return self.le(0.)
-
-    @staticmethod
-    def _quantize_lower_bound(value, decimals):
-        if not isfinite(value):
-            return value
-        h = 10 ** decimals
-        return round(ceil(value * h) / h, decimals)
-
-    @staticmethod
-    def _quantize_upper_bound(value, decimals):
-        if not isfinite(value):
-            return value
-        h = 10 ** decimals
-        return round(floor(value * h) / h, decimals)
-
-    @A
-    def ge(domain, lb):
-        if lb >= domain.lb:
-            lb = FixedPointAssumptions._quantize_lower_bound(lb, domain.decimals)
-            return domain.with_new_bounds(lower_bound=lb)
-        return domain
-
-    @A
-    def le(domain, ub):
-        if ub <= domain.ub:
-            ub = FixedPointAssumptions._quantize_upper_bound(ub, domain.decimals)
-            return domain.with_new_bounds(upper_bound=ub)
-        return domain
+class FixedPointAssumptions(FloatingPointAssumptions):
+    pass
 
 
 @register_assume(d.IntegerColumn)

@@ -15,8 +15,23 @@ from dicer.stats import (
     as_distribution,
     Delta,
     ReflectedDistribution,
+    TruncatedContinuousDistribution,
     _deduplicate_support,
 )
+
+
+@pytest.mark.parametrize('lower, upper', [(-2., 1.), (10., 11.)])
+def test_truncated_continuous_distribution_is_normalized_and_invertible(lower, upper):
+    law = TruncatedContinuousDistribution(norm(), lower, upper)
+    reference = truncnorm(lower, upper)
+    x = np.linspace(lower, upper, 9)
+    q = np.array([0., .1, .5, .9, 1.])
+
+    np.testing.assert_allclose(law.pdf(x), reference.pdf(x), rtol=1e-12)
+    np.testing.assert_allclose(law.cdf(x), reference.cdf(x), atol=1e-12)
+    np.testing.assert_allclose(law.ppf(q), reference.ppf(q), rtol=1e-12)
+    np.testing.assert_allclose(law.expect(), reference.mean(), rtol=1e-12)
+    assert law.pdf(lower - 1.) == law.pdf(upper + 1.) == 0.
 
 
 def test_finite_ordered_support_distribution_rvs():

@@ -19,7 +19,6 @@ from dicer.infer.continuous import (
     infer_genpareto_tail,
     infer_normal_tail,
     infer_uniform_tail,
-    quantile_discretize,
 )
 
 
@@ -37,5 +36,4 @@ __all__ = [
     'infer_genpareto_tail',
     'infer_normal_tail',
     'infer_uniform_tail',
-    'quantile_discretize',
 ]

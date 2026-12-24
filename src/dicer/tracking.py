@@ -156,33 +156,6 @@ class ColumnTransformations(Descriptor):
         return self._finalize_transform(MissingIndicator(self.domain))
 
 
-def _descriptor_domain(domain_or_tracker):
-    if isinstance(domain_or_tracker, Tracker):
-        return domain_or_tracker.unpack('domain')
-    return domain_or_tracker
-
-
-def _assumptions_for(domain_or_tracker):
-    descriptor_domain = _descriptor_domain(domain_or_tracker)
-    if isinstance(descriptor_domain, Column):
-        descriptor_domain = descriptor_domain.observed
-    return descriptor_domain._Assumptions(domain_or_tracker)
-
-
-def _transformations_for(domain_or_tracker):
-    descriptor_domain = _descriptor_domain(domain_or_tracker)
-    if isinstance(descriptor_domain, Column):
-        descriptor_domain = descriptor_domain.observed
-    return descriptor_domain._Transformations(domain_or_tracker)
-
-
-def _inferences_for(domain_or_tracker):
-    descriptor_domain = _descriptor_domain(domain_or_tracker)
-    if isinstance(descriptor_domain, Column):
-        descriptor_domain = descriptor_domain.observed
-    return descriptor_domain._Inferences(domain_or_tracker)
-
-
 # ----------  Decorators for methods of Descriptor Classes ------------
 
 
@@ -309,7 +282,7 @@ def register_transform(domain_cls):
             )
     def decorator(descriptor_cls):
         def transform(self):
-            return _transformations_for(Tracker(self))
+            return self._Transformations(Tracker(self))
         domain_cls._Transformations = descriptor_cls
         domain_cls.transform = property(transform)
         return descriptor_cls
@@ -320,7 +293,7 @@ def register_transform(domain_cls):
 def register_assume(domain_cls):
     def decorator(descriptor_cls):
         def assume(self):
-            return _assumptions_for(self)
+            return self._Assumptions(self)
         domain_cls._Assumptions = descriptor_cls
         domain_cls.assume = property(assume)
         return descriptor_cls
@@ -345,7 +318,7 @@ def register_infer(domain_cls):
         )
     def decorator(descriptor_cls):
         def infer(self):
-            return _inferences_for(Tracker(self))
+            return self._Inferences(Tracker(self))
         domain_cls._Inferences = descriptor_cls
         domain_cls.infer = property(infer)
         return descriptor_cls
@@ -387,15 +360,15 @@ class Tracker:
     
     @property
     def assume(self):
-        return _assumptions_for(self)
+        return self._tracked_domain._Assumptions(self)
     
     @property
     def transform(self):
-        return _transformations_for(self)
+        return self._tracked_domain._Transformations(self)
 
     @property
     def infer(self):
-        return _inferences_for(self)
+        return self._tracked_domain._Inferences(self)
     
     def _with_domain(self, domain):
         self = self.copy()
@@ -1028,7 +1001,7 @@ class FrameInferences(FrameDescriptor):
                     data=data,
                     random_state=deepcopy(self._tracker._tracked_prng),
                 )
-                infer_method = getattr(_inferences_for(col_tracker), name, None)
+                infer_method = getattr(col_tracker.infer, name, None)
                 if infer_method is None:
                     raise AttributeError(f'{col} has no {name} infer method.')
                 result = infer_method(*args, **kwargs, **observations)
@@ -1081,7 +1054,7 @@ class FrameTransformations(FrameDescriptor):
             operations = []
             current_domain = self.domain
             for col_name, col in matching:
-                transform_method = getattr(_transformations_for(col), name, None)
+                transform_method = getattr(col._Transformations(col), name, None)
                 if transform_method is None:
                     raise AttributeError(f'{col} has no {name} transform method.')
                 transformation = transform_method(*args, **kwargs)

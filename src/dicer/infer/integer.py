@@ -148,15 +148,26 @@ class IntegerInferences(ColumnInferences):
     @I
     def quantile_discretize(
         domain, vals, num_bins,
+        left_tail=None, right_tail=None, middle_distribution='uniform',
         min_prob_left_tail=None, min_prob_right_tail=None,
-        left_tail_distribution='auto', right_tail_distribution='auto',
-        assume_bounds=False, *, middle_distribution='uniform', smoothing=0.5,
+        *, left_bound='assume', right_bound='assume',
+        smoothing=0.5,
     ):
         """Fit integer quantile cuts and piecewise reconstruction laws.
 
+        Both tails default to None, an alias for uniform.
         Auto uses uniform on bounded sides and GPD on unbounded sides.
+        Each bound policy is 'assume' (the default) or 'keep': assume
+        declares that side's fitted endpoint as a domain bound, while keep
+        retains its declared bound and constrains GPD fitting to reach it.
         Each fitted piece is conditioned separately on every bin it spans.
         Repeated cuts are deduplicated, so num_bins is an upper bound.
+        Minimum tail probabilities cover all observations, including ties;
+        tail regions expand by whole bins to include ceil(probability * N)
+        observations. Zero disables tail fitting. On an unbounded side this
+        requires that side's bound policy to be 'assume' and assumes the
+        observed extreme as its bound. Overlapping tail regions raise,
+        including for single-bin fits.
         """
         _validate_num_bins(num_bins)
         vals = np.asarray(vals)
@@ -164,77 +175,60 @@ class IntegerInferences(ColumnInferences):
             raise ValueError('Quantile inference requires nonempty one-dimensional data.')
         if middle_distribution not in ('uniform', 'empirical', None):
             raise ValueError("middle_distribution must be 'uniform', 'empirical', or None.")
+        if left_bound not in ('assume', 'keep') or right_bound not in ('assume', 'keep'):
+            raise ValueError("Bound modes must be 'assume' or 'keep'.")
 
         names, probabilities = [], []
-        for bound, name, prob in (
-            (domain.lb, left_tail_distribution, min_prob_left_tail),
-            (domain.ub, right_tail_distribution, min_prob_right_tail),
+        for left, bound, name, prob, policy in (
+            (True, domain.lb, left_tail, min_prob_left_tail, left_bound),
+            (False, domain.ub, right_tail, min_prob_right_tail, right_bound),
         ):
-            if name == 'auto':
+            if name is None:
+                name = 'uniform'
+            elif name == 'auto':
                 name = 'uniform' if np.isfinite(bound) else 'genpareto'
             if name not in ('uniform', 'empirical', 'genpareto'):
-                raise ValueError("Tail distribution must be 'auto', 'uniform', 'empirical', or 'genpareto'.")
+                raise ValueError("Tail distribution must be None, 'auto', 'uniform', 'empirical', or 'genpareto'.")
             if prob is None:
                 prob = 0.0 if name == 'uniform' else 0.05
             _validate_tail_probability(prob)
-            if not np.isfinite(bound) and name != 'uniform' and prob == 0:
-                raise ValueError('An unbounded fitted tail requires probability greater than zero.')
+            if prob == 0 and not np.isfinite(bound):
+                if policy == 'keep':
+                    argument = 'left_bound' if left else 'right_bound'
+                    raise ValueError(
+                        f"Zero tail probability on an unbounded side requires {argument}='assume'."
+                    )
+                domain = domain.assume.ge(vals.min()) if left else domain.assume.le(vals.max())
             names.append(name)
             probabilities.append(prob)
-        if sum(probabilities) >= 1:
-            raise ValueError('Tail probabilities must sum to less than one.')
-
-        raw_cuts = np.ceil(np.quantile(vals, np.arange(1, num_bins) / num_bins))
-        cuts = np.unique(raw_cuts)
+        cuts = np.unique(np.ceil(np.quantile(vals, np.arange(1, num_bins) / num_bins)))
         cuts = cuts[(cuts > max(domain.lb, vals.min())) & (cuts <= domain.ub)]
         count = cuts.size + 1
 
-        # A single bin has no identifiable left/middle/right split. On an
-        # unbounded domain use empirical reconstruction over the observed range.
-        if count == 1:
-            if assume_bounds:
-                domain = domain.assume.ge(vals.min()).assume.le(vals.max())
-            base = None
-            if not domain.is_bounded or middle_distribution == 'empirical':
-                base = infer_integer_empirical_tail(
-                    vals, domain.lb if domain.is_bounded_left else vals.min(),
-                    domain_bound=domain.ub if domain.is_bounded_right else vals.max(),
-                    smoothing=smoothing,
-                )
-            return domain.transform.digitize(
-                cuts, piece_bins=[0, 1], piece_distributions=[base],
-            )
-
-        counts = []
-        for left, prob, bound, name in (
-            (True, probabilities[0], domain.lb, names[0]),
-            (False, probabilities[1], domain.ub, names[1]),
-        ):
-            requested = int(np.ceil(prob * num_bins))
-            if requested:
-                threshold = raw_cuts[requested - 1 if left else -requested]
-                boundary = int(np.searchsorted(cuts, threshold)) + 1
-                n = boundary if left else count - boundary
-            else:
-                n = 0
-            if not np.isfinite(bound):
-                n = max(1, n)
-            counts.append(min(n, count))
-        left_count, right_count = counts
-        right_start = count - right_count
+        required = [int(np.ceil(prob * vals.size)) for prob in probabilities]
+        ranks = [max(required[0] - 1, 0), min(vals.size - required[1], vals.size - 1)]
+        left_code, right_code = np.searchsorted(
+            cuts, np.partition(vals, ranks)[ranks], side='right',
+        )
+        left_count = int(left_code) + 1 if probabilities[0] else 0
+        right_start = int(right_code) if probabilities[1] else count
+        right_count = count - right_start
         if left_count > right_start:
             raise ValueError('Tail pieces overlap after deduplicating quantile cuts.')
 
         bases = [None, None, None]
-        for left, n, name, bound in (
-            (True, left_count, names[0], domain.lb),
-            (False, right_count, names[1], domain.ub),
+        for left, n, name, bound, policy in (
+            (True, left_count, names[0], domain.lb, left_bound),
+            (False, right_count, names[1], domain.ub, right_bound),
         ):
             if n == 0:
                 continue
-            threshold = cuts[n - 1] - 1 if left else cuts[count - n - 1]
+            if left:
+                threshold = cuts[n - 1] - 1 if n < count else domain.ub
+            else:
+                threshold = cuts[count - n - 1] if n < count else domain.lb
             tail_vals = vals[vals <= threshold] if left else vals[vals >= threshold]
-            options = dict(left=left, domain_bound=bound, force_unbounded=not assume_bounds)
+            options = dict(left=left, domain_bound=bound, force_unbounded=policy == 'keep')
             if name == 'genpareto':
                 base = infer_integer_genpareto_tail(tail_vals, threshold, **options)
             elif name == 'empirical':
@@ -244,7 +238,7 @@ class IntegerInferences(ColumnInferences):
             else:
                 base = infer_integer_uniform_tail(tail_vals, threshold, **options)
             bases[0 if left else 2] = base
-            if assume_bounds and base is not None:
+            if policy == 'assume' and base is not None:
                 domain = domain.assume.ge(base.support()[0]) if left else domain.assume.le(base.support()[1])
 
         if middle_distribution == 'empirical' and left_count < right_start:

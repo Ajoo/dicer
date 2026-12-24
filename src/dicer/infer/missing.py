@@ -25,28 +25,26 @@ def infer_impute(nullable, values, strategy='mode'):
     if observed.size == 0:
         raise ValueError('Cannot infer imputation from an all-missing column.')
 
-    value_domain = input_domain.observed
-
     if strategy == 'mean':
-        if not isinstance(value_domain, domain.FloatingPointColumn):
+        if not isinstance(input_domain, domain.FloatingPointColumn):
             raise TypeError(
                 'Mean imputation requires a floating-point value domain.'
             )
         fill_value = np.mean(observed)
     elif strategy == 'median':
-        if not isinstance(value_domain, domain.OrderedColumn):
+        if not isinstance(input_domain, domain.OrderedColumn):
             raise TypeError(
                 'Median imputation requires an ordered value domain.'
             )
         fill_value = np.median(observed)
     else:
-        if value_domain.finite:
-            indexes = np.asarray(value_domain.index(observed), dtype=np.intp)
+        if input_domain.finite:
+            indexes = np.asarray(input_domain.index(observed), dtype=np.intp)
             counts = np.bincount(
                 indexes,
-                minlength=value_domain.cardinality,
+                minlength=input_domain.cardinality,
             )
-            fill_value = value_domain.at(np.argmax(counts))
+            fill_value = input_domain.at(np.argmax(counts))
         else:
             codes, uniques = pd.factorize(
                 observed,
