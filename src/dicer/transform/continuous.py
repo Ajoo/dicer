@@ -13,16 +13,16 @@ from dicer import domain as d
 from dicer.tracking import register_transform, ColumnTransformations, T
 from dicer.stats import (
     ContinuousDistribution,
+    TruncatedContinuousDistribution,
     FiniteOrderedSupportDistribution,
     Distribution,
     Delta,
     OrderedDistribution,
     as_distribution,
     NoDensityMixin,
-    NoAtomsMixin,
 )
 from dicer.transform._base import (
-    OptionalTransformationStep,
+    FixedPointReconstruction,
     Transformation,
     PushforwardMixin,
 )
@@ -531,13 +531,11 @@ class RoundedPushedForwardDistribution(NoDensityMixin, PushedForwardDistribution
 
         # Last output lattice point at or below the query, allowing its tolerance.
         safe_y = np.where(np.isfinite(y), y, 0.0)
-        indices = np.floor(safe_y / domain.precision)
-        if hasattr(domain, 'check_decimals'):
-            nearest = to_indices(safe_y)
-            indices = np.where(domain.check_decimals(safe_y, nearest), nearest, indices)
+        if isinstance(domain, d.FixedPointColumn):
+            indices = domain._floor_indices(safe_y)
             output = domain._from_indexes(indices)
         else:
-            output = indices
+            indices = output = np.floor(safe_y)
 
         # Include the cell's upper endpoint only if it rounds to this output.
         upper = transformation.pullback_ub(output)
@@ -587,13 +585,7 @@ class AtomicScaledPushedForwardDistribution(
 
     def cdf(self, y):
         y = np.asarray(y, dtype=float)
-        finite = np.isfinite(y)
-        safe_y = np.where(finite, y, 0.0)
-        nearest = self.domain._to_indices(safe_y)
-        index = np.where(
-            self.domain.check_decimals(safe_y, nearest),
-            nearest, np.floor(safe_y / self._precision),
-        )
+        index = self.domain._floor_indices(y)
         cumulative = self.dist.cdf(index)
         lower, upper = self.domain._index_bounds
         cumulative = np.where((index < lower) | np.isneginf(y), 0.0, cumulative)
@@ -601,14 +593,14 @@ class AtomicScaledPushedForwardDistribution(
         return np.where(np.isnan(y), np.nan, cumulative)
 
     def ppf(self, q):
-        return self.domain._from_indexes(self.dist.ppf(q))
+        indices = self.dist.ppf(q)
+        # scipy's integer PPF can return the index below its support at zero.
+        indices = np.where(np.asarray(q) == 0, np.maximum(indices, self.dist.support()[0]), indices)
+        return self.domain._from_indexes(indices)
 
 
-class UniformDequantizedPushedForwardDistribution(
-    NoAtomsMixin,
-    PushedForwardDistribution,
-):
-    """Spread each finite-precision atom uniformly over its rounding cell."""
+class UniformDequantizedPushedForwardDistribution(PushedForwardDistribution):
+    """Spread each atom over its rounding cell, retaining degenerate endpoint cells."""
 
     def _cell(self, x):
         transformation = self.transformation
@@ -619,6 +611,11 @@ class UniformDequantizedPushedForwardDistribution(
         upper = np.minimum(value + half_width, transformation.ub)
         return value, lower, upper
 
+    def pmf(self, x):
+        x = np.asarray(x)
+        value, lower, upper = self._cell(x)
+        return np.where((lower == upper) & (x == lower), self.dist.pmf(value), 0.)
+
     def pdf(self, x):
         x = np.asarray(x)
         safe_x = np.where(np.isfinite(x), x, 0.0)
@@ -627,7 +624,7 @@ class UniformDequantizedPushedForwardDistribution(
         density = np.divide(
             self.dist.pmf(value),
             width,
-            out=np.zeros_like(np.broadcast_arrays(x, width)[0], dtype=float),
+            out=np.zeros(np.broadcast_shapes(x.shape, self.shape)),
             where=width > 0,
         )
         valid = (x >= self.domain.lb) & (x <= self.domain.ub)
@@ -645,8 +642,9 @@ class UniformDequantizedPushedForwardDistribution(
             out=np.zeros_like(np.broadcast_arrays(x, mass)[0], dtype=float),
             where=upper > lower,
         )
+        fraction = np.where((upper == lower) & (x >= lower), 1., fraction)
         cumulative = cumulative_below + mass * np.clip(fraction, 0.0, 1.0)
-        cumulative = np.where(x <= self.domain.lb, 0.0, cumulative)
+        cumulative = np.where(x < self.domain.lb, 0.0, cumulative)
         cumulative = np.where(x >= self.domain.ub, 1.0, cumulative)
         return np.where(np.isnan(x), np.nan, cumulative)
 
@@ -668,8 +666,12 @@ class UniformDequantizedPushedForwardDistribution(
             where=mass > 0,
         )
         result = lower + np.clip(fraction, 0.0, 1.0) * (upper - lower)
-        result = np.where(q == 0.0, self.domain.lb, result)
-        result = np.where(q == 1.0, self.domain.ub, result)
+        if isinstance(self.dist, Delta):
+            _, lb, ub = self._cell(self.dist.value)
+        else:
+            lb, ub = self.support()
+        result = np.where(q == 0.0, lb, result)
+        result = np.where(q == 1.0, ub, result)
         return np.where((q < 0.0) | (q > 1.0), np.nan, result)
 
 
@@ -797,15 +799,6 @@ class AtomizingTransformation(Transformation):
 @register_transform(d.FloatingPointColumn)
 class FloatingPointTransformations(ColumnTransformations):
 
-    def _inverse_projection(self, other_domain):
-        assert isinstance(other_domain, d.FloatingPointColumn)
-        assert np.allclose(
-            [self.domain.lb, self.domain.ub],
-            [other_domain.lb, other_domain.ub],
-            rtol=1e-12,
-            atol=1e-15,
-        )
-
     @T
     def digitize(
             domain: d.Column,
@@ -824,8 +817,7 @@ class FloatingPointTransformations(ColumnTransformations):
         domain.check_dtype(bins.dtype)
         bins = np.r_[domain.lb, bins, domain.ub]
 
-        digitize = FinitePrecisionDigitize if hasattr(domain, 'precision') else Digitize
-        t = digitize(domain, bins)
+        t = Digitize(domain, bins)
         num_bins = bins.size - 1
         if piece_bins is None and piece_distributions is None:
             if not domain.is_bounded:
@@ -1026,17 +1018,8 @@ class FloatingPointTransformations(ColumnTransformations):
 
 @register_transform(d.FixedPointColumn)
 class FixedPointTransformations(FloatingPointTransformations):
-
-    def _inverse_projection(self, other_domain):
-        input_domain = self.domain.observed
-        if input_domain == other_domain:
-            return
-        assert isinstance(other_domain, d.FloatingPointColumn)
-        return OptionalTransformationStep(
-            Round(other_domain, input_domain.decimals),
-            option='fixed_point',
-            default=True,
-        )
+    # Call the undecorated floating-point builders so @T finalizes and lifts
+    # the fixed-point transformation once, after its inverse is specialized.
 
     @T
     def dequantize(domain, lb=None, ub=None):
@@ -1052,26 +1035,79 @@ class FixedPointTransformations(FloatingPointTransformations):
         t_inv = IntToFixedPoint(t.output_domain, domain.decimals)
         return t, t_inv
 
-    def clip(
-            self,
-            lb: float|None=None,
-            ub: float|None=None,
-            left_dist: Distribution=None,
-            right_dist: Distribution=None,
-            ):
-        if lb is not None and not np.all(self.domain.check_decimals(lb)):
+    @T
+    def digitize(domain, bins, piece_bins=None, piece_distributions=None):
+        from dicer.transform.fixed_point import FixedPointInverseDigitize
+
+        result = FloatingPointTransformations.digitize.__wrapped__(
+            domain, bins, piece_bins, piece_distributions,
+        )
+        if isinstance(result, tuple):
+            forward, continuous = result
+        else:
+            return FinitePrecisionDigitize(domain, result.bins)
+
+        forward = FinitePrecisionDigitize(domain, forward.bins)
+        continuous.inverse = forward
+        lattice = FixedPointInverseDigitize(forward, continuous)
+        return forward, FixedPointReconstruction(forward.output_domain, lattice, continuous)
+
+    @T
+    def map(domain, f, df, f_inv=None, df_inv=None):
+        from dicer.transform.fixed_point import map_reconstruction
+
+        result = FloatingPointTransformations.map.__wrapped__(domain, f, df, f_inv, df_inv)
+        if not isinstance(result, tuple):
+            return result
+        forward, inverse = result
+        return forward, map_reconstruction(forward, inverse)
+
+    @T
+    def clip(domain, lb=None, ub=None, left_dist=None, right_dist=None):
+        from dicer.transform.fixed_point import clip_reconstruction
+
+        if lb is not None and not np.all(domain.check_decimals(lb)):
             raise NotImplementedError(
                 "clip on a fixed-point domain with a non fixed-point lower bound"
-                f"is not supported. Got {lb} which does not have {self.domain.decimals} decimals."
+                f"is not supported. Got {lb} which does not have {domain.decimals} decimals."
             )
-
-        if ub is not None and not np.all(self.domain.check_decimals(ub)):
+        if ub is not None and not np.all(domain.check_decimals(ub)):
             raise NotImplementedError(
                 "clip on a fixed-point domain with a non fixed-point upper bound"
-                f"is not supported. Got {ub} which does not have {self.domain.decimals} decimals."
+                f"is not supported. Got {ub} which does not have {domain.decimals} decimals."
             )
+        result = FloatingPointTransformations.clip.__wrapped__(
+            domain, lb, ub, left_dist, right_dist,
+        )
+        if not isinstance(result, tuple):
+            return result
+        forward, inverse = result
+        return forward, clip_reconstruction(forward, inverse)
 
-        return super().clip(lb, ub, left_dist, right_dist)
+    @T
+    def round(domain, decimals=0):
+        from dicer.transform.fixed_point import FixedPointRound, InverseFixedPointRound
+
+        forward = FixedPointRound(domain, decimals)
+        continuous = UniformDequantize(forward.output_domain, domain.lb, domain.ub)
+        lattice = InverseFixedPointRound(forward)
+        return forward, FixedPointReconstruction(forward.output_domain, lattice, continuous)
+
+    @T
+    def piecewise_affine(domain, xp, yp):
+        from dicer.transform.fixed_point import map_reconstruction
+
+        forward, inverse = FloatingPointTransformations.piecewise_affine.__wrapped__(domain, xp, yp)
+        return forward, map_reconstruction(forward, inverse)
+
+    @T
+    def generalized_piecewise_affine(domain, xp, yp):
+        from dicer.transform.fixed_point import map_reconstruction
+
+        forward, inverse = FloatingPointTransformations.generalized_piecewise_affine.__wrapped__(
+            domain, xp, yp,
+        )
+        return forward, map_reconstruction(forward, inverse)
 
 
 ## CONCRETE TRANSFORMS — FLOATING POINT INPUT
@@ -1278,7 +1314,7 @@ class InvertibleMap(InvertibleTransformation):
     is_deterministic: ClassVar[bool] = True
 
     def apply(self, x, random_state=None):
-        return self.f(x)
+        return self.f(np.asarray(x))
 
     def log_abs_det_jacobian(self, x):
         return np.log(np.abs(self.df(x)))
@@ -1365,7 +1401,6 @@ class FinitePrecisionDigitize(Digitize):
 
 
 # TODO: how to handle combination of continuous and discrete
-# TODO: adapt to fixed point
 @dataclass
 class Clip(PushforwardMixin, Transformation):
     lb: float|int|None=None
@@ -1463,6 +1498,17 @@ class Unclip(PushforwardMixin, Transformation):
                 f'The {side} reconstruction distribution must be scalar.'
             )
 
+    def conditional(self, x):
+        x = np.asarray(x)
+        if x.ndim:
+            clipped = np.clip(x, self.lb, self.ub) if self.lb is not None or self.ub is not None else x
+            return self.pushforward_distribution(Delta._unchecked(self.input_domain, clipped))
+        if self.lb is not None and x <= self.lb:
+            return self.left_dist
+        if self.ub is not None and x >= self.ub:
+            return self.right_dist
+        return Delta._unchecked(self.output_domain, x)
+
     def apply(self, x, random_state=None):
         prng = np.random.default_rng(random_state)
         x = np.asarray(x)
@@ -1482,8 +1528,6 @@ class Unclip(PushforwardMixin, Transformation):
             )
         return y
 
-    # TODO: need to make sure that the Round that gets appended to match
-    # fixed point handles rdist and ldist
     @property
     def output_domain(self):
         lb, ub = self.input_domain.lb, self.input_domain.ub
@@ -1585,6 +1629,9 @@ class DequantizeRound(Round):
 
     def apply(self, x, random_state=None):
         y = super().apply(x, random_state)
+        # A tie at an outer half-cell still belongs to the available endpoint.
+        y = np.where(x == self.input_domain.lb, np.maximum(y, self.output_domain.lb), y)
+        y = np.where(x == self.input_domain.ub, np.minimum(y, self.output_domain.ub), y)
         if isinstance(self.output_domain, d.IntegerColumn):
             return y.astype(np.int64)
         return y
@@ -1708,9 +1755,14 @@ class UniformDequantize(PushforwardMixin, Transformation):
         return d.FloatingPointColumn(self.lb, self.ub)
 
     def conditional(self, x):
+        x = np.asarray(x)
+        if x.ndim:
+            return self.pushforward_distribution(Delta._unchecked(self.input_domain, x))
         h = self.input_domain.precision
         lb = np.maximum(x - h/2, self.lb)
         ub = np.minimum(x + h/2, self.ub)
+        if np.all(lb == ub):
+            return Delta(self.output_domain, lb)
         return as_distribution(uniform(lb, ub - lb))
 
 
@@ -1756,6 +1808,23 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
         self._bin_moments = {}
 
         self._compute_cumulative_bins()
+
+    def conditional(self, x):
+        x = np.asarray(x)
+        valid = np.isfinite(x) & (x % 1 == 0) & (x >= 0) & (x < self.input_domain.cardinality)
+        if not np.all(valid):
+            raise ValueError('No reconstruction exists for the supplied bin code.')
+        if x.ndim:
+            return self.pushforward_distribution(Delta._unchecked(self.input_domain, x))
+        code = int(x)
+        lo, hi = self.bins[code:code + 2]
+        if lo == hi:
+            return Delta(self.output_domain, lo)
+        piece = np.searchsorted(self.piece_bins[1:], code, side='right')
+        law = self.piece_distributions[piece]
+        if law is None:
+            return as_distribution(uniform(lo, hi - lo))
+        return TruncatedContinuousDistribution(law, lo, hi)
 
     @property
     def output_domain(self):
@@ -1925,7 +1994,15 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
                 qi1 = self.cumulative_bins[i][xi + 1]
                 y[mask] = distr.ppf(qi0 + dqi * (qi1 - qi0))
         
-        lower, upper = self.reconstruction_support()
+        if isinstance(px, Delta):
+            lower, upper = np.empty(x.shape), np.empty(x.shape)
+            for code in np.unique(x):
+                conditional = self.conditional(code)
+                mask = x == code
+                lower[mask] = conditional.ppf(0.)
+                upper[mask] = conditional.ppf(1.)
+        else:
+            lower, upper = self.reconstruction_support()
         y = np.where(q == 0., lower, y)
         y = np.where(q == 1., upper, y)
         y = np.where((q < 0.) | (q > 1.), np.nan, y)
@@ -1933,8 +2010,9 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
 
     def moment(self, px: FiniteOrderedSupportDistribution, order: int):
         m = self.bin_moments(order)
-        p = px.probabilities
-        return p @ m
+        if isinstance(px, Delta):
+            return m[px.value]
+        return px.probabilities @ m
     
     def bin_moments(self, order):
         if order in self._bin_moments:
@@ -1987,4 +2065,6 @@ class ContinuousInverseDigitize(PushforwardMixin, Transformation):
                         conditional = True
                         )
             
+        if isinstance(px, Delta):
+            return efunc[px.value]
         return px.probabilities @ efunc

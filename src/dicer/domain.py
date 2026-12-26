@@ -430,6 +430,14 @@ class FixedPointColumn(FinitePrecisionMixin, ContinuousColumn):
         """Convert lattice indexes to floating-point values."""
         return np.asarray(indexes, dtype=float) / 10 ** self.decimals
 
+    def _floor_indices(self, values):
+        """Return the last lattice index at or below each value."""
+        scaled = np.asarray(values, dtype=float) * 10 ** self.decimals
+        nearest = np.rint(scaled)
+        tolerance = self.rtol + self.atol * 10 ** self.decimals
+        on_grid = np.isclose(scaled, nearest, rtol=0, atol=tolerance)
+        return np.where(on_grid, nearest, np.floor(scaled))
+
     def _bound_index(self, value, rounding):
         if not isfinite(value):
             return value

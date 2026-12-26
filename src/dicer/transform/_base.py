@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import ClassVar
 
 import numpy as np
@@ -38,9 +39,11 @@ class Transformation:
             f'{type(self).__name__} cannot propagate input domain restrictions.'
         )
 
-    def conditional(self, x):
+    def conditional(self, x, **options):
         """Returns conditional distribution p(Y|X=x).
         """
+        if options:
+            return self.resolve(**options).conditional(x)
         if not self.is_deterministic:
             # Requires specific implementation by subclass
             raise NotImplementedError
@@ -52,7 +55,7 @@ class Transformation:
             raise NotImplementedError(
                 'Distributions over grouped columns are not implemented.'
             )
-        return Delta(output_domain, y)
+        return Delta._unchecked(output_domain, y)
 
     def pushforward_distribution(self, distribution: Distribution) -> Distribution:
         raise NotImplementedError(
@@ -94,6 +97,11 @@ class IdentityTransformation(Transformation):
 
     def __post_init__(self):
         self.inverse = self
+
+    def resolve(self, *, fixed_point=True):
+        if not fixed_point and isinstance(self.input_domain, domain.FixedPointColumn):
+            return IdentityTransformation(domain.FloatingPointColumn(self.input_domain.lb, self.input_domain.ub))
+        return self
 
     def apply(self, x, random_state=None):
         return x
@@ -215,6 +223,15 @@ class PullbackMixin:
 class SeriesTransformation(Transformation):
     transformations: list[Transformation]
 
+    @cached_property
+    def inverse(self):
+        steps = [step.inverse for step in reversed(self.transformations)]
+        if any(step is None for step in steps):
+            return None
+        inverse = SeriesTransformation(self.output_domain, steps)
+        inverse.inverse = self
+        return inverse
+
     def restrict_output_domain(self, output_domain):
         steps = []
         for transformation in reversed(self.transformations):
@@ -240,15 +257,34 @@ class SeriesTransformation(Transformation):
     def is_lossy(self):
         return any(t.is_lossy for t in self.transformations)
 
-    def apply(self, x, random_state=None):
+    def resolve(self, **options):
+        if not options:
+            return self
+        steps = [step.resolve(**options) for step in self.transformations]
+        return SeriesTransformation(steps[0].input_domain, steps)
+
+    def conditional(self, x, **options):
+        first, *rest = self.resolve(**options).transformations
+        # TODO: Optimize for deterministic steps
+        distribution = first.conditional(x)
+        for step in rest:
+            distribution = step.pushforward_distribution(distribution)
+        return distribution
+
+    def __call__(self, x, random_state=None, **options):
+        return self.apply(x, random_state=random_state, **options)
+
+    def apply(self, x, random_state=None, **options):
+        if options:
+            return self.resolve(**options).apply(x, random_state=random_state)
         prng = np.random.default_rng(random_state)
         for t in self.transformations:
             x = t.apply(x, random_state=prng)
 
         return x
 
-    def pushforward_distribution(self, distribution):
-        for t in self.transformations:
+    def pushforward_distribution(self, distribution, **options):
+        for t in self.resolve(**options).transformations:
             distribution = t.pushforward_distribution(distribution)
         return distribution
 
@@ -276,87 +312,17 @@ class SeriesTransformation(Transformation):
         return SeriesTransformation(self.input_domain, transformations)
 
 
-@dataclass(frozen=True)
-class OptionalTransformationStep:
-    """A series step selected by one named configuration option."""
-
-    transformation: Transformation
-    option: str
-    default: bool
-
-
 @dataclass
-class ConfigurableSeriesTransformation(Transformation):
-    """A series that resolves optional steps before it is evaluated.
+class FixedPointReconstruction(Transformation):
+    """Two reconstruction laws fitted by the forward transformation."""
 
-    The default resolution behaves like an ordinary transformation and owns a
-    single output domain. Alternative resolutions may have different output
-    domains, which are available through :meth:`output_domain_for`.
-    """
+    lattice: Transformation
+    continuous: Transformation
 
-    transformations: list[Transformation | OptionalTransformationStep]
-
-    def __post_init__(self):
-        self.resolve()
-
-    def _resolved_options(self, options):
-        defaults = {}
-        for step in self.transformations:
-            if not isinstance(step, OptionalTransformationStep):
-                continue
-            if (
-                step.option in defaults
-                and defaults[step.option] != step.default
-            ):
-                raise ValueError(
-                    f'Optional steps disagree on the default for '
-                    f'{step.option!r}.'
-                )
-            defaults[step.option] = step.default
-
-        allowed = set(defaults)
-
-        unknown = set(options) - allowed
-        if unknown:
-            names = ', '.join(sorted(unknown))
-            raise TypeError(f'Unknown transformation option(s): {names}.')
-
-        resolved = {**defaults, **options}
-        for name in allowed:
-            value = resolved[name]
-            if not isinstance(value, (bool, np.bool_)):
-                raise TypeError(
-                    f'{name} must be a boolean; got {value!r}.'
-                )
-            resolved[name] = bool(value)
-        return resolved
-
-    def resolve(self, **options):
-        options = self._resolved_options(options)
-        transformations = []
-        for step in self.transformations:
-            if isinstance(step, OptionalTransformationStep):
-                if not options[step.option]:
-                    continue
-                step = step.transformation
-            transformations.append(step)
-
-        if not transformations:
-            return IdentityTransformation(self.input_domain)
-
-        current_domain = self.input_domain
-        for transformation in transformations:
-            if transformation.input_domain != current_domain:
-                raise ValueError(
-                    'Configured transformation domains do not compose: '
-                    f'{current_domain!r} != '
-                    f'{transformation.input_domain!r}.'
-                )
-            current_domain = transformation.output_domain
-
-        if len(transformations) == 1:
-            return transformations[0]
-        return SeriesTransformation(self.input_domain, transformations)
+    def resolve(self, *, fixed_point=True):
+        if not isinstance(fixed_point, (bool, np.bool_)):
+            raise TypeError(f'fixed_point must be a boolean; got {fixed_point!r}.')
+        return self.lattice if fixed_point else self.continuous
 
     def __call__(self, x, random_state=None, **options):
         return self.apply(x, random_state=random_state, **options)
@@ -366,6 +332,9 @@ class ConfigurableSeriesTransformation(Transformation):
 
     def pushforward_distribution(self, distribution, **options):
         return self.resolve(**options).pushforward_distribution(distribution)
+
+    def conditional(self, x, **options):
+        return self.resolve(**options).conditional(x)
 
     def pullback_distribution(self, distribution, **options):
         return self.resolve(**options).pullback_distribution(

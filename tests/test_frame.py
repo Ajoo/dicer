@@ -493,7 +493,7 @@ def test_frame_transformation_getitem_returns_composed_column_lineage():
         fit.transformation['missing']
 
 
-def test_frame_column_pullback_can_disable_fixed_point_atomization():
+def test_frame_column_pullback_can_select_continuous_reconstruction():
     source = pd.DataFrame({'a': [0.0, 0.5, 1.0]})
     fit = (
         FrameTracker.from_dataframe(source)
@@ -506,16 +506,14 @@ def test_frame_column_pullback_can_disable_fixed_point_atomization():
     transformation = fit.transformation['a']
     output_distribution = uniform(loc=1.0, scale=2.0)
 
-    lattice = transformation.pullback_distribution(output_distribution)
+    with pytest.raises(ValueError, match="reachable outputs"):
+        transformation.pullback_distribution(output_distribution)
     continuous = transformation.pullback_distribution(
         output_distribution,
         fixed_point=False,
     )
 
-    assert lattice.domain == FixedPointColumn(2, 0.0, 1.0)
     assert continuous.domain == FloatingPointColumn(0.0, 1.0)
-    assert lattice.pdf(0.5) == 0.0
-    assert lattice.pmf(0.5) == pytest.approx(0.01)
     assert continuous.pdf(0.5) == pytest.approx(1.0)
     assert continuous.pmf(0.5) == 0.0
 

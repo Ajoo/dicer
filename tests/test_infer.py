@@ -9,13 +9,11 @@ from dicer import Column
 from dicer.domain import FixedPointColumn, FloatingPointColumn, IntegerColumn
 from dicer.stats import FiniteOrderedSupportDistribution, ReflectedDistribution
 from dicer.transform._base import (
-    ConfigurableSeriesTransformation,
-    SeriesTransformation,
+    FixedPointReconstruction,
 )
 from dicer.transform.continuous import (
     ContinuousInverseDigitize,
     GeneralizedPiecewiseAffine,
-    Round,
     Unclip,
 )
 from dicer.transform.missing import MissingAwareTransformation
@@ -242,22 +240,18 @@ class TestFixedPointInferences:
         ).unpack('domain') == FixedPointColumn(2, 0.0, np.inf)
 
     @pytest.mark.parametrize('method', ['standardize', 'min_max_scale'])
-    def test_scalers_use_optional_fixed_point_projection(self, data, method):
+    def test_scalers_reconstruct_reachable_lattice_values(self, data, method):
         result = getattr(self.tracker(data).infer, method)()
         transform = result.unpack('transformations')
 
         assert isinstance(transform.inverse, MissingAwareTransformation)
         assert isinstance(
             transform.inverse.transformation,
-            ConfigurableSeriesTransformation,
+            FixedPointReconstruction,
         )
         lattice_inverse = transform.inverse.resolve(fixed_point=True)
         assert isinstance(lattice_inverse, MissingAwareTransformation)
-        assert isinstance(lattice_inverse.transformation, SeriesTransformation)
-        assert isinstance(
-            lattice_inverse.transformation.transformations[-1],
-            Round,
-        )
+        assert lattice_inverse.output_domain == transform.input_domain
         reconstructed = transform.inverse(result.unpack('data'))
         np.testing.assert_allclose(reconstructed, data)
         assert FixedPointColumn(2).check_decimals(reconstructed).all()
@@ -267,7 +261,7 @@ class TestFixedPointInferences:
         )
         np.testing.assert_allclose(continuous, data)
 
-    def test_clip_fits_tails_and_rounds_inverse(self, data):
+    def test_clip_fits_lattice_and_continuous_tails(self, data):
         result = self.tracker(data).infer.clip(lb=-1.0, ub=1.0)
         transform = result.unpack('transformations')
 
@@ -280,27 +274,19 @@ class TestFixedPointInferences:
         assert isinstance(transform.inverse, MissingAwareTransformation)
         assert isinstance(
             transform.inverse.transformation,
-            ConfigurableSeriesTransformation,
+            FixedPointReconstruction,
         )
         inverse = transform.inverse.resolve(fixed_point=False)
         lattice_inverse = transform.inverse.resolve(fixed_point=True)
         assert isinstance(inverse.transformation, Unclip)
-        assert isinstance(lattice_inverse.transformation, SeriesTransformation)
-        assert isinstance(
-            lattice_inverse.transformation.transformations[0],
-            Unclip,
-        )
-        assert isinstance(
-            lattice_inverse.transformation.transformations[-1],
-            Round,
-        )
+        assert lattice_inverse.output_domain == transform.input_domain
         reconstructed = transform.inverse(
             np.array([-1.0, 0.0, 1.0]),
             random_state=123,
         )
         assert FixedPointColumn(2).check_decimals(reconstructed).all()
 
-    def test_to_quantiles_uses_optional_fixed_point_projection(self, data):
+    def test_to_quantiles_uses_lattice_boundary_selector(self, data):
         result = self.tracker(data).infer.to_quantiles(num_quantiles=20)
         transform = result.unpack('transformations')
 
@@ -312,26 +298,18 @@ class TestFixedPointInferences:
         assert isinstance(transform.inverse, MissingAwareTransformation)
         assert isinstance(
             transform.inverse.transformation,
-            ConfigurableSeriesTransformation,
+            FixedPointReconstruction,
         )
         inverse = transform.inverse.resolve(fixed_point=False)
         lattice_inverse = transform.inverse.resolve(fixed_point=True)
         assert isinstance(inverse.transformation, GeneralizedPiecewiseAffine)
-        assert isinstance(lattice_inverse.transformation, SeriesTransformation)
-        assert isinstance(
-            lattice_inverse.transformation.transformations[0],
-            GeneralizedPiecewiseAffine,
-        )
-        assert isinstance(
-            lattice_inverse.transformation.transformations[-1],
-            Round,
-        )
+        assert lattice_inverse.output_domain == transform.input_domain
         np.testing.assert_allclose(
             transform.inverse([0.0, 1.0]),
             [data.min(), data.max()],
         )
 
-    def test_quantile_discretize_rounds_stochastic_inverse(self):
+    def test_quantile_discretize_reconstructs_inside_each_fixed_point_bin(self):
         data = np.round(np.linspace(-2.0, 2.0, 101), 2)
         tracker = (
             self.tracker(data)
@@ -348,24 +326,17 @@ class TestFixedPointInferences:
         assert isinstance(transform.inverse, MissingAwareTransformation)
         assert isinstance(
             transform.inverse.transformation,
-            ConfigurableSeriesTransformation,
+            FixedPointReconstruction,
         )
         inverse = transform.inverse.resolve(fixed_point=False)
         lattice_inverse = transform.inverse.resolve(fixed_point=True)
         assert isinstance(inverse.transformation, ContinuousInverseDigitize)
-        assert isinstance(lattice_inverse.transformation, SeriesTransformation)
-        assert isinstance(
-            lattice_inverse.transformation.transformations[0],
-            ContinuousInverseDigitize,
-        )
-        assert isinstance(
-            lattice_inverse.transformation.transformations[-1],
-            Round,
-        )
+        assert lattice_inverse.output_domain == transform.input_domain
         reconstructed = transform.inverse(
             np.arange(5),
             random_state=123,
         )
+        np.testing.assert_array_equal(transform(reconstructed), np.arange(5))
         assert FixedPointColumn(2).check_decimals(reconstructed).all()
         continuous = transform.inverse(
             np.arange(5),
@@ -559,7 +530,7 @@ class TestQuantileDiscretize:
         expected_bounds = (-10, 10) if bound == 'keep' else (-2, 2)
         assert transform.input_domain == domain.with_new_bounds(*expected_bounds)
         inverse = transform.inverse
-        if isinstance(inverse, ConfigurableSeriesTransformation):
+        if isinstance(inverse, FixedPointReconstruction):
             inverse = inverse.resolve(fixed_point=False)
         np.testing.assert_array_equal(inverse.piece_bins, [0, transform.output_domain.cardinality])
         assert inverse.piece_distributions == [None]

@@ -633,8 +633,16 @@ class Delta(NoDensityMixin, Distribution):
         self.value = np.asarray(self.value)
         self.domain.validate(self.value)
 
+    @classmethod
+    def _unchecked(cls, domain, value):
+        """Construct a conditional law for already accepted transformation input."""
+        result = cls.__new__(cls, domain)
+        result.domain = domain.observed
+        result.value = np.asarray(value)
+        return result
+
     def pmf(self, x):
-        return x == self.value
+        return np.asarray(x == self.value, dtype=float)
     
     def rvs(self, size=None, random_state=None):
         if size is None:
@@ -648,7 +656,7 @@ class Delta(NoDensityMixin, Distribution):
 
 class OrderedDelta(Delta, OrderedDistribution):
     def cdf(self, x):
-        return x >= self.value
+        return np.asarray(x >= self.value, dtype=float)
     
     def ppf(self, q):
-        return np.broadcast_to(self.value, q.shape)
+        return np.broadcast_arrays(self.value, q)[0]

@@ -6,8 +6,7 @@ from scipy.integrate import trapezoid
 from dicer import domain as d
 from dicer.stats import Delta, FiniteOrderedSupportDistribution, as_distribution
 from dicer.transform._base import (
-    ConfigurableSeriesTransformation,
-    SeriesTransformation,
+    FixedPointReconstruction,
 )
 from dicer.transform.continuous import (
     AtomicScaledPushedForwardDistribution,
@@ -322,12 +321,10 @@ def test_to_int_pushforward_and_atomic_pullback():
 def test_affine_on_fixed_point_propagates_continuous_and_atomic_measures():
     domain = d.FixedPointColumn(2, -1.0, 1.0)
     _, transform = domain.transform.affine(2.0, 1.0).unpack()
-    assert isinstance(transform.inverse, ConfigurableSeriesTransformation)
+    assert isinstance(transform.inverse, FixedPointReconstruction)
     raw_inverse = transform.inverse.resolve(fixed_point=False)
     lattice_inverse = transform.inverse.resolve(fixed_point=True)
-    assert isinstance(lattice_inverse, SeriesTransformation)
-    assert lattice_inverse.transformations[0] is raw_inverse
-    assert isinstance(lattice_inverse.transformations[-1], Round)
+    assert lattice_inverse.output_domain == transform.input_domain
     assert raw_inverse.inverse is transform
     assert not hasattr(transform, '_mathematical_inverse')
     assert transform.inverse.output_domain == domain
@@ -336,7 +333,9 @@ def test_affine_on_fixed_point_propagates_continuous_and_atomic_measures():
     ) == d.FloatingPointColumn(-1.0, 1.0)
 
     y = np.array([0.004, 1.006])
-    np.testing.assert_allclose(transform.inverse(y), [-0.5, 0.0])
+    with pytest.raises(ValueError, match='no fixed-point preimage'):
+        transform.inverse(y)
+    np.testing.assert_allclose(transform.inverse([0., 1.]), [-.5, 0.])
     np.testing.assert_allclose(
         transform.inverse(y, fixed_point=False),
         [-0.498, 0.003],
@@ -350,10 +349,8 @@ def test_affine_on_fixed_point_propagates_continuous_and_atomic_measures():
         continuous.cdf(np.array([-0.01, 0.01])),
         np.array([0.2475, 0.2525]),
     )
-    reconstructed = transform.pullback_distribution(continuous)
-    assert reconstructed.domain == domain
-    np.testing.assert_allclose(reconstructed.pdf([-0.5, 0.0, 0.5]), 0.0)
-    np.testing.assert_allclose(reconstructed.pmf([-0.5, 0.0, 0.5]), 0.005)
+    with pytest.raises(ValueError, match='reachable lattice'):
+        transform.pullback_distribution(continuous)
 
     continuous_reconstruction = transform.pullback_distribution(
         continuous,
@@ -370,11 +367,6 @@ def test_affine_on_fixed_point_propagates_continuous_and_atomic_measures():
         0.0,
     )
 
-    pushed_through_inverse = transform.inverse.pushforward_distribution(continuous)
-    np.testing.assert_allclose(
-        pushed_through_inverse.pmf([-0.5, 0.0, 0.5]),
-        reconstructed.pmf([-0.5, 0.0, 0.5]),
-    )
     continuous_through_inverse = transform.inverse.pushforward_distribution(
         continuous,
         fixed_point=False,
@@ -394,33 +386,25 @@ def test_affine_on_fixed_point_propagates_continuous_and_atomic_measures():
     assert pulled_atoms.pmf(0.0) == pytest.approx(rounded.pmf(0.0))
 
 
-def test_piecewise_affine_inverse_has_optional_fixed_point_projection():
+def test_piecewise_affine_has_exact_and_continuous_reconstruction():
     domain = d.FixedPointColumn(2, -1.0, 1.0)
     _, transform = domain.transform.piecewise_affine(
         np.array([-1.0, 0.0, 1.0]),
         np.array([-2.0, 0.0, 3.0]),
     ).unpack()
 
-    assert isinstance(transform.inverse, ConfigurableSeriesTransformation)
+    assert isinstance(transform.inverse, FixedPointReconstruction)
     raw_inverse = transform.inverse.resolve(fixed_point=False)
     lattice_inverse = transform.inverse.resolve(fixed_point=True)
-    assert isinstance(lattice_inverse, SeriesTransformation)
-    assert lattice_inverse.transformations[0] is raw_inverse
-    assert isinstance(lattice_inverse.transformations[-1], Round)
+    assert lattice_inverse.output_domain == transform.input_domain
     assert raw_inverse.inverse is transform
     assert transform.inverse.output_domain == domain
 
     output_distribution = uniform(-2.0, 5.0)
-    pulled = transform.pullback_distribution(output_distribution)
-    pushed_through_inverse = transform.inverse.pushforward_distribution(
-        output_distribution
-    )
+    with pytest.raises(ValueError, match='reachable outputs'):
+        transform.pullback_distribution(output_distribution)
     x = np.array([-0.5, 0.0, 0.5])
-    np.testing.assert_allclose(pulled.pdf(x), 0.0)
-    np.testing.assert_allclose(
-        pulled.pmf(x),
-        pushed_through_inverse.pmf(x),
-    )
+    np.testing.assert_allclose(transform.inverse(transform(x)), x)
     continuous_pulled = transform.pullback_distribution(
         output_distribution,
         fixed_point=False,
@@ -438,16 +422,14 @@ def test_fixed_point_option_propagates_through_series():
     )
     output_distribution = uniform(2.0, 18.0)
 
-    lattice = transform.pullback_distribution(output_distribution)
+    with pytest.raises(ValueError, match="reachable outputs"):
+        transform.pullback_distribution(output_distribution)
     continuous = transform.pullback_distribution(
         output_distribution,
         fixed_point=False,
     )
 
-    assert lattice.domain == d.FixedPointColumn(2, 0.0, 1.0)
     assert continuous.domain == d.FloatingPointColumn(0.0, 1.0)
-    assert lattice.pdf(0.5) == 0.0
-    assert lattice.pmf(0.5) > 0.0
     assert continuous.pdf(0.5) > 0.0
     assert continuous.pmf(0.5) == 0.0
 
@@ -852,20 +834,18 @@ class TestGeneralizedPiecewiseAffineDistributionMapping:
         np.testing.assert_allclose(transformation.inverse([0.0, 1.0]), [-1.0, 1.0])
         return transformation
 
-    def test_fixed_point_inverse_has_optional_round_projection(self):
+    def test_fixed_point_inverse_preserves_graph_selector(self):
         source_domain = d.FixedPointColumn(2, -10.0, 10.0)
         _, transform = source_domain.transform.generalized_piecewise_affine(
             np.array([-1.0, 0.0, 1.0]),
             np.array([0.0, 0.5, 1.0]),
         ).unpack()
 
-        assert isinstance(transform.inverse, ConfigurableSeriesTransformation)
+        assert isinstance(transform.inverse, FixedPointReconstruction)
         raw_inverse = transform.inverse.resolve(fixed_point=False)
         lattice_inverse = transform.inverse.resolve(fixed_point=True)
         assert isinstance(raw_inverse, GeneralizedPiecewiseAffine)
-        assert isinstance(lattice_inverse, SeriesTransformation)
-        assert lattice_inverse.transformations[0] is raw_inverse
-        assert isinstance(lattice_inverse.transformations[-1], Round)
+        assert lattice_inverse.output_domain == transform.input_domain
         assert raw_inverse.output_domain == d.FloatingPointColumn(-10.0, 10.0)
         assert transform.inverse.output_domain == source_domain
         assert transform.inverse.output_domain_for(
@@ -873,10 +853,8 @@ class TestGeneralizedPiecewiseAffineDistributionMapping:
         ) == d.FloatingPointColumn(-10.0, 10.0)
         np.testing.assert_allclose(transform.inverse([0.0, 1.0]), [-1.0, 1.0])
 
-        pulled = transform.pullback_distribution(uniform())
-        assert pulled.domain == source_domain
-        assert pulled.pdf(0.0) == 0.0
-        assert pulled.pmf(0.0) == pytest.approx(0.005)
+        with pytest.raises(ValueError, match="reachable outputs"):
+            transform.pullback_distribution(uniform())
 
         continuous = transform.pullback_distribution(
             uniform(),
