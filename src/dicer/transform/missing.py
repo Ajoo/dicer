@@ -107,20 +107,20 @@ class MissingAwareTransformation(Transformation):
             inner.input_domain,
             self.input_domain.missing_value,
         )
-        return MissingAwareTransformation(input_domain, inner)
+        return lift_transformation(inner, input_domain)
 
     def restrict_input_domain(self, input_domain):
         inner = self.transformation.restrict_input_domain(
             input_domain.observed,
         )
-        return MissingAwareTransformation(input_domain, inner)
+        return lift_transformation(inner, input_domain)
 
-    def conditional(self, x):
+    def conditional(self, x, **options):
         if np.any(self.input_domain.missing_mask(x)):
             raise ValueError(
                 'A conditional distribution requires an observed input value.'
             )
-        return self.transformation.conditional(x)
+        return self.transformation.resolve(**options).conditional(x)
 
     def pushforward_distribution(self, distribution):
         return self.transformation.pushforward_distribution(distribution)

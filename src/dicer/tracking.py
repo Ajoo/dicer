@@ -141,10 +141,6 @@ class ColumnInferences(Descriptor):
 
 
 class ColumnTransformations(Descriptor):
-    def _inverse_projection(self, other_domain):
-        assert self.domain.observed == other_domain
-        return None
-
     def fill_missing(self, fill_value):
         from dicer.transform.missing import FillMissing
 
@@ -190,15 +186,6 @@ def T(transformation_method):
         if isinstance(t, tuple):
             assert len(t) == 2
             t, t_inv = t
-            projection = self._inverse_projection(t_inv.output_domain)
-            if projection is not None:
-                from dicer.transform._base import ConfigurableSeriesTransformation
-
-                t_inv.inverse = t
-                t_inv = ConfigurableSeriesTransformation(
-                    t_inv.input_domain,
-                    [t_inv, projection],
-                )
             t = t.with_inverse(t_inv)
         if input_domain.is_nullable:
             from dicer.transform.missing import lift_transformation

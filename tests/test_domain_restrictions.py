@@ -108,3 +108,29 @@ def test_invalid_assumption_does_not_modify_column_pipeline():
     with pytest.raises(ValueError):
         tracker.assume.ge(2)
     assert tracker.finish().transformation.input_domain == FixedPointColumn(0)
+
+
+@pytest.mark.parametrize('nullable', [False, True])
+def test_composed_inverse_after_quantile_fit_restricts_to_int(nullable):
+    source = pd.DataFrame({'x': np.random.default_rng(0).poisson(30, 1000).astype(float)})
+    tracker = FrameTracker.from_dataframe(source)
+    if not nullable:
+        tracker = tracker.infer['x'].missing()
+    fit = (tracker.infer['x'].fixed_point().transform['x'].to_int()
+           .infer['x'].quantile_discretize(8).finish())
+    column = fit.transformation['x']
+    assert column.inverse.inverse is column
+    assert column.inverse.output_domain == column.input_domain
+    codes = np.tile(np.arange(8), 100)
+    samples = column.inverse(codes, random_state=0)
+    np.testing.assert_array_equal(column(samples), codes)
+    if nullable:
+        samples = column.inverse(pd.array([0, pd.NA, 7], dtype='Int64'), random_state=0)
+        np.testing.assert_array_equal(pd.isna(samples), [False, True, False])
+        np.testing.assert_array_equal(column(samples[[0, 2]]), [0, 7])
+
+
+def test_series_with_a_forward_only_step_has_no_inverse():
+    first = FixedPointColumn(2).transform.to_int().finish().transformation
+    second = first.output_domain.transform.digitize(np.array([0])).finish().transformation
+    assert (second * first).inverse is None

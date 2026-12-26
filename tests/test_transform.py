@@ -278,3 +278,52 @@ def test_zero_digit_round_preserves_float_representation_until_to_int():
     integers = to_int.apply(rounded)
     assert integers.dtype.kind == 'i'
     np.testing.assert_array_equal(integers, rounded)
+
+
+def test_fixed_point_digitize_uniform_mass_and_samples_stay_in_the_encoded_bin():
+    domain = FixedPointColumn(2, 0., 1.)
+    transform = domain.transform.digitize(np.array([.27, .5317, .76])).finish().transformation
+    grid = np.arange(101) / 100
+    codes = transform(grid)
+    probabilities = FiniteOrderedSupportDistribution(transform.output_domain, np.eye(4))
+    lattice = transform.pullback_distribution(probabilities)
+    expected = (codes[:, None] == np.arange(4)) / np.bincount(codes)
+
+    np.testing.assert_allclose(lattice.pmf(grid[:, None]), expected)
+    np.testing.assert_allclose(lattice.cdf(grid[:, None]), expected.cumsum(axis=0), atol=1e-14)
+    np.testing.assert_allclose(lattice.ppf(0.), [0., .27, .54, .76])
+    np.testing.assert_allclose(lattice.ppf(1.), [.26, .53, .75, 1.])
+    samples = lattice.rvs(size=(5000, 4), random_state=0)
+    np.testing.assert_array_equal(transform(samples), np.broadcast_to(np.arange(4), samples.shape))
+    continuous = transform.pullback_distribution(probabilities, fixed_point=False)
+    assert continuous.pdf(.531)[1] == pytest.approx(1 / (.5317 - .27))
+
+
+def test_fixed_point_digitize_weights_fitted_tail_cells_within_each_bin():
+    domain = FixedPointColumn(1)
+    transform = domain.transform.digitize(
+        np.array([-.22, .45]), piece_bins=[0, 3], piece_distributions=[norm()],
+    ).finish().transformation
+    codes = np.repeat(np.arange(3), 5000)
+    np.testing.assert_array_equal(transform(transform.inverse(codes, random_state=1)), codes)
+    grid = np.arange(-2, 5) / 10
+    law = transform.pullback_distribution(Delta(transform.output_domain, 1))
+    masses = norm.cdf(grid + .05) - norm.cdf(grid - .05)
+    np.testing.assert_allclose(law.pmf(grid), masses / masses.sum())
+    np.testing.assert_array_equal(law.pmf([-.3, .5]), [0., 0.])
+    np.testing.assert_allclose(law.ppf([0., 1.]), [grid[0], grid[-1]])
+
+
+def test_fixed_point_digitize_rejects_reconstruction_of_unreachable_codes_only():
+    domain = FixedPointColumn(0, 0, 4)
+    transform = domain.transform.digitize(np.array([1.2, 1.7, 2., 2.])).finish().transformation
+    # The cuts leave codes 1 and 2 empty. Code 3 owns the atom at 2.
+    with pytest.raises(ValueError, match='Bin 1 contains no lattice points'):
+        transform.inverse([0, 1])
+    with pytest.raises(ValueError, match='Bin 2 contains no lattice points'):
+        transform.pullback_distribution(Delta(transform.output_domain, 2))
+    atom = transform.pullback_distribution(Delta(transform.output_domain, 3))
+    np.testing.assert_array_equal(atom.pmf(np.arange(5)), [0., 0., 1., 0., 0.])
+    np.testing.assert_array_equal(atom.rvs(size=10), np.full(10, 2.))
+    raw = transform.inverse.resolve(fixed_point=False)
+    assert 1.2 <= raw(1, random_state=0) < 1.7
