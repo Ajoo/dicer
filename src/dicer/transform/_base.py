@@ -7,6 +7,7 @@ from typing import ClassVar
 import numpy as np
 
 from dicer import domain
+from dicer._markers import PipelineMark, check_mark_name
 from dicer.stats import Distribution, Delta
 
 
@@ -16,7 +17,6 @@ class Transformation:
     inverse: Transformation | None = field(default=None, init=False, repr=False)
     is_deterministic: ClassVar[bool]
     is_lossy: ClassVar[bool]
-
     def __call__(self, x, random_state=None):
         return self.apply(x, random_state=random_state)
 
@@ -26,6 +26,10 @@ class Transformation:
     def validate(self, x) -> None:
         """Validate values against this transformation's input domain."""
         self.input_domain.validate(x)
+
+    def from_mark(self, name):
+        """Return the fitted transformation after a named boundary."""
+        raise KeyError(f'Unknown pipeline mark {name!r}.')
 
     def restrict_output_domain(self, output_domain):
         """Return a rebuilt transformation with a narrower output domain."""
@@ -39,11 +43,9 @@ class Transformation:
             f'{type(self).__name__} cannot propagate input domain restrictions.'
         )
 
-    def conditional(self, x, **options):
+    def conditional(self, x):
         """Returns conditional distribution p(Y|X=x).
         """
-        if options:
-            return self.resolve(**options).conditional(x)
         if not self.is_deterministic:
             # Requires specific implementation by subclass
             raise NotImplementedError
@@ -65,15 +67,10 @@ class Transformation:
     def pullback_distribution(
         self,
         distribution: Distribution,
-        **options,
     ) -> Distribution:
         raise NotImplementedError(
             f'{type(self).__name__} does not implement distribution pullback.'
         )
-
-    def resolve(self, **options) -> Transformation:
-        """Resolve configuration options to a concrete transformation."""
-        return self
 
     def with_inverse(self, inverse: Transformation):
         self.inverse = inverse
@@ -98,11 +95,6 @@ class IdentityTransformation(Transformation):
     def __post_init__(self):
         self.inverse = self
 
-    def resolve(self, *, fixed_point=True):
-        if not fixed_point and isinstance(self.input_domain, domain.FixedPointColumn):
-            return IdentityTransformation(domain.FloatingPointColumn(self.input_domain.lb, self.input_domain.ub))
-        return self
-
     def apply(self, x, random_state=None):
         return x
 
@@ -113,7 +105,7 @@ class IdentityTransformation(Transformation):
     def pushforward_distribution(self, distribution):
         return distribution
 
-    def pullback_distribution(self, distribution, **options):
+    def pullback_distribution(self, distribution):
         return distribution
 
 
@@ -156,7 +148,6 @@ class PushforwardMixin:
     def pullback_distribution(
         self,
         distribution: Distribution,
-        **options,
     ) -> Distribution:
         """Pulls-back through the transformation a distribution over the output domain.
 
@@ -174,8 +165,7 @@ class PushforwardMixin:
             raise NotImplementedError(
                 "pullback_distribution requires an inverse transformation."
             )
-        inverse = self.inverse.resolve(**options)
-        return inverse.pushforward_distribution(distribution)
+        return self.inverse.pushforward_distribution(distribution)
 
 
 class PullbackMixin:
@@ -202,7 +192,6 @@ class PullbackMixin:
     def pullback_distribution(
         self,
         distribution: Distribution,
-        **options,
     ) -> Distribution:
         """Pulls-back through the transformation a distribution over the output domain.
 
@@ -221,11 +210,34 @@ class PullbackMixin:
 
 @dataclass
 class SeriesTransformation(Transformation):
-    transformations: list[Transformation]
+    transformations: list[Transformation | PipelineMark]
+
+    def __post_init__(self):
+        seen = []
+        for step in self.transformations:
+            if isinstance(step, PipelineMark):
+                check_mark_name(seen, step.name)
+                seen.append(step)
+
+    def from_mark(self, name):
+        current = self.input_domain
+        for index, step in enumerate(self.transformations):
+            if isinstance(step, PipelineMark):
+                if step.name == name:
+                    remaining = self.transformations[index + 1:]
+                    if not remaining:
+                        return IdentityTransformation(current)
+                    return SeriesTransformation(current, list(remaining))
+            else:
+                current = step.output_domain
+        raise KeyError(f'Unknown pipeline mark {name!r}.')
 
     @cached_property
     def inverse(self):
-        steps = [step.inverse for step in reversed(self.transformations)]
+        steps = [step.inverse for step in reversed(self.transformations)
+                 if not isinstance(step, PipelineMark)]
+        if not steps:
+            return IdentityTransformation(self.input_domain).inverse
         if any(step is None for step in steps):
             return None
         inverse = SeriesTransformation(self.output_domain, steps)
@@ -235,67 +247,83 @@ class SeriesTransformation(Transformation):
     def restrict_output_domain(self, output_domain):
         steps = []
         for transformation in reversed(self.transformations):
+            if isinstance(transformation, PipelineMark):
+                steps.append(transformation)
+                continue
             step = transformation.restrict_output_domain(output_domain)
             steps.append(step)
             output_domain = step.input_domain
         steps.reverse()
-        return SeriesTransformation(steps[0].input_domain, steps)
+        input_domain = output_domain
+        for index, transformation in enumerate(steps):
+            if isinstance(transformation, PipelineMark):
+                continue
+            if transformation.input_domain != output_domain:
+                transformation = transformation.restrict_input_domain(output_domain)
+                steps[index] = transformation
+            output_domain = transformation.output_domain
+        return SeriesTransformation(input_domain, steps)
 
     def restrict_input_domain(self, input_domain):
         steps = []
+        original_input = input_domain
         for transformation in self.transformations:
+            if isinstance(transformation, PipelineMark):
+                steps.append(transformation)
+                continue
             step = transformation.restrict_input_domain(input_domain)
             steps.append(step)
             input_domain = step.output_domain
-        return SeriesTransformation(steps[0].input_domain, steps)
+        return SeriesTransformation(original_input, steps)
 
     @property
     def is_deterministic(self):
-        return all(t.is_deterministic for t in self.transformations)
+        return all(t.is_deterministic for t in self.transformations if not isinstance(t, PipelineMark))
 
     @property
     def is_lossy(self):
-        return any(t.is_lossy for t in self.transformations)
+        return any(t.is_lossy for t in self.transformations if not isinstance(t, PipelineMark))
 
-    def resolve(self, **options):
-        if not options:
-            return self
-        steps = [step.resolve(**options) for step in self.transformations]
-        return SeriesTransformation(steps[0].input_domain, steps)
-
-    def conditional(self, x, **options):
-        first, *rest = self.resolve(**options).transformations
+    def conditional(self, x):
+        steps = [step for step in self.transformations
+                 if not isinstance(step, PipelineMark)]
+        if not steps:
+            return IdentityTransformation(self.input_domain).conditional(x)
+        first, *rest = steps
         # TODO: Optimize for deterministic steps
         distribution = first.conditional(x)
         for step in rest:
             distribution = step.pushforward_distribution(distribution)
         return distribution
 
-    def __call__(self, x, random_state=None, **options):
-        return self.apply(x, random_state=random_state, **options)
-
-    def apply(self, x, random_state=None, **options):
-        if options:
-            return self.resolve(**options).apply(x, random_state=random_state)
+    def apply(self, x, random_state=None):
         prng = np.random.default_rng(random_state)
         for t in self.transformations:
-            x = t.apply(x, random_state=prng)
+            if not isinstance(t, PipelineMark):
+                x = t.apply(x, random_state=prng)
 
         return x
 
-    def pushforward_distribution(self, distribution, **options):
-        for t in self.resolve(**options).transformations:
-            distribution = t.pushforward_distribution(distribution)
+    def pushforward_distribution(self, distribution):
+        for t in self.transformations:
+            if not isinstance(t, PipelineMark):
+                distribution = t.pushforward_distribution(distribution)
         return distribution
 
-    def pullback_distribution(self, distribution, **options):
+    def pullback_distribution(self, distribution):
+        if self.inverse is not None:
+            return self.inverse.pushforward_distribution(distribution)
         for t in reversed(self.transformations):
-            distribution = t.pullback_distribution(distribution, **options)
+            if not isinstance(t, PipelineMark):
+                distribution = t.pullback_distribution(distribution)
         return distribution
 
     @property
     def output_domain(self):
-        return self.transformations[-1].output_domain
+        for step in reversed(self.transformations):
+            if not isinstance(step, PipelineMark):
+                return step.output_domain
+        return self.input_domain
 
     def __mul__(self, other):
         assert other.output_domain == self.input_domain
@@ -310,49 +338,3 @@ class SeriesTransformation(Transformation):
         assert self.output_domain == other.input_domain
         transformations = [*self.transformations, other]
         return SeriesTransformation(self.input_domain, transformations)
-
-
-@dataclass
-class FixedPointReconstruction(Transformation):
-    """Two reconstruction laws fitted by the forward transformation."""
-
-    lattice: Transformation
-    continuous: Transformation
-
-    def resolve(self, *, fixed_point=True):
-        if not isinstance(fixed_point, (bool, np.bool_)):
-            raise TypeError(f'fixed_point must be a boolean; got {fixed_point!r}.')
-        return self.lattice if fixed_point else self.continuous
-
-    def __call__(self, x, random_state=None, **options):
-        return self.apply(x, random_state=random_state, **options)
-
-    def apply(self, x, random_state=None, **options):
-        return self.resolve(**options).apply(x, random_state=random_state)
-
-    def pushforward_distribution(self, distribution, **options):
-        return self.resolve(**options).pushforward_distribution(distribution)
-
-    def conditional(self, x, **options):
-        return self.resolve(**options).conditional(x)
-
-    def pullback_distribution(self, distribution, **options):
-        return self.resolve(**options).pullback_distribution(
-            distribution,
-            **options,
-        )
-
-    def output_domain_for(self, **options):
-        return self.resolve(**options).output_domain
-
-    @property
-    def output_domain(self):
-        return self.output_domain_for()
-
-    @property
-    def is_deterministic(self):
-        return self.resolve().is_deterministic
-
-    @property
-    def is_lossy(self):
-        return self.resolve().is_lossy

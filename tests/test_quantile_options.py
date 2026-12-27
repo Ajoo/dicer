@@ -7,6 +7,12 @@ from dicer.domain import FixedPointColumn, FloatingPointColumn, IntegerColumn
 from dicer.infer import continuous
 
 
+def fitted_bins(transform):
+    if hasattr(transform, 'transformations'):
+        transform = transform.transformations[-1]
+    return transform.bins
+
+
 def fail_tail_work(*args):
     pytest.fail('This fit must not select or fit a tail.')
 
@@ -26,7 +32,7 @@ def test_default_fit_handles_small_tied_and_constant_samples(domain, num_bins, v
     assert fit.transformation.inverse is not None
     assert fit.transformation.output_domain.cardinality <= num_bins
     if np.unique(values).size > 1:
-        assert np.all(np.diff(fit.transformation.bins) > 0)
+        assert np.all(np.diff(fitted_bins(fit.transformation)) > 0)
     fit.transformation.validate(values)
     np.testing.assert_array_equal(fit.transformation(values), fit.data)
 
@@ -50,7 +56,7 @@ def test_two_bin_budget_fits_qualifying_boundary_atoms(domain, values, expected)
     transform = domain.infer.quantile_discretize(
         2, left_tail='clipped', right_tail='clipped', data=np.array(values),
     ).finish().transformation
-    np.testing.assert_array_equal(transform.bins, expected)
+    np.testing.assert_array_equal(fitted_bins(transform), expected)
     assert transform.inverse is not None
 
 
@@ -88,7 +94,7 @@ def test_fixed_point_boundary_modes_on_uniform_grid(mode, atoms):
     transform = FixedPointColumn(1, 0, 1).infer.quantile_discretize(
         64, left_tail=mode, right_tail=mode, data=np.arange(11) / 10,
     ).finish().transformation
-    assert np.count_nonzero(np.diff(transform.bins) == 0) == atoms
+    assert np.count_nonzero(np.diff(fitted_bins(transform)) == 0) == atoms
 
 
 @pytest.mark.parametrize('family', ['normal', 'genpareto'])
@@ -114,7 +120,7 @@ def test_none_uniform_and_zero_probability_have_the_same_reconstruction(domain, 
         np.testing.assert_array_equal(transform.inverse.piece_bins, [0, 16])
         if reference is not None:
             assert transform.input_domain == reference.input_domain
-            np.testing.assert_array_equal(transform.bins, reference.bins)
+            np.testing.assert_array_equal(fitted_bins(transform), fitted_bins(reference))
         reference = transform
 
 
@@ -138,7 +144,7 @@ def test_bins_only_skip_tail_selection_fitting_and_support_inference(domain, mon
     reference = domain.infer.quantile_discretize(
         8, left_tail=None, right_tail=None, data=values,
     ).finish().transformation
-    np.testing.assert_array_equal(transform.bins[1:-1], reference.bins[1:-1])
+    np.testing.assert_array_equal(fitted_bins(transform)[1:-1], fitted_bins(reference)[1:-1])
     np.testing.assert_array_equal(transform(values), reference(values))
 
 
@@ -151,7 +157,7 @@ def test_bins_only_preserve_boundary_atom_assumptions(mode, monkeypatch):
         16, inverse=False, left_tail=mode, right_tail='normal', data=values,
     ).finish().transformation
     assert transform.input_domain == FloatingPointColumn(0)
-    np.testing.assert_array_equal(transform.bins[:2], [0., 0.])
+    np.testing.assert_array_equal(fitted_bins(transform)[:2], [0., 0.])
     assert transform.inverse is None
     np.testing.assert_array_equal(transform(values[:100]), 0)
 
@@ -190,3 +196,29 @@ def test_clipped_rejects_kept_unbounded_side_even_below_threshold(mode):
             16, right_tail=mode, right_bound='keep', min_boundary_atom_prob=1.,
             inverse=False, data=np.arange(100.),
         )
+
+
+def test_fixed_point_quantile_cuts_are_midpoints_and_preserve_atom_edges():
+    domain = FixedPointColumn(1, 0, 1)
+    values = np.repeat(np.arange(11) / 10, [2, 2, 2, 20, 2, 2, 2, 2, 2, 2, 2])
+    transform = domain.infer.quantile_discretize(
+        8, interior_atoms=[.3], data=values,
+    ).finish().transformation
+    edges = fitted_bins(transform)
+    np.testing.assert_allclose(edges[[0, -1]], [0, 1])
+    assert np.count_nonzero(np.isclose(edges, .3)) == 2
+    ordinary = edges[1:-1][~np.isclose(edges[1:-1], .3)]
+    np.testing.assert_allclose(ordinary / domain.precision % 1, .5, atol=1e-12)
+    assert len(np.unique(ordinary)) == len(ordinary)
+    samples = transform.inverse(transform(values), random_state=3)
+    assert np.all(domain.check_decimals(samples))
+
+
+def test_fixed_point_quantile_deduplicates_ordinary_grid_gaps():
+    values = np.repeat([0., .1, .2, .3], [40, 30, 20, 10])
+    transform = FixedPointColumn(1, 0, .3).infer.quantile_discretize(
+        20, data=values,
+    ).finish().transformation
+    assert transform.output_domain.cardinality <= 4
+    assert np.all(np.diff(fitted_bins(transform)) > 0)
+    np.testing.assert_allclose(fitted_bins(transform)[[0, -1]], [0, .3])

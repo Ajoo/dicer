@@ -43,19 +43,7 @@ class MissingAwareTransformation(Transformation):
     def is_lossy(self):
         return self.transformation.is_lossy
 
-    def __call__(self, values, random_state=None, **options):
-        return self.apply(
-            values,
-            random_state=random_state,
-            **options,
-        )
-
-    def apply(self, values, random_state=None, **options):
-        if options:
-            return self.resolve(**options).apply(
-                values,
-                random_state=random_state,
-            )
+    def apply(self, values, random_state=None):
         values = np.asarray(values)
         missing = self.input_domain.missing_mask(values)
         observed = values[~missing]
@@ -115,27 +103,18 @@ class MissingAwareTransformation(Transformation):
         )
         return lift_transformation(inner, input_domain)
 
-    def conditional(self, x, **options):
+    def conditional(self, x):
         if np.any(self.input_domain.missing_mask(x)):
             raise ValueError(
                 'A conditional distribution requires an observed input value.'
             )
-        return self.transformation.resolve(**options).conditional(x)
+        return self.transformation.conditional(x)
 
     def pushforward_distribution(self, distribution):
         return self.transformation.pushforward_distribution(distribution)
 
-    def pullback_distribution(self, distribution, **options):
-        return self.transformation.pullback_distribution(
-            distribution,
-            **options,
-        )
-
-    def resolve(self, **options):
-        resolved = self.transformation.resolve(**options)
-        if resolved is self.transformation:
-            return self
-        return MissingAwareTransformation(self.input_domain, resolved)
+    def pullback_distribution(self, distribution):
+        return self.transformation.pullback_distribution(distribution)
 
     def __getattr__(self, name):
         return getattr(self.transformation, name)

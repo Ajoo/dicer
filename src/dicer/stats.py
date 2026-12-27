@@ -53,6 +53,8 @@ class Distribution:
         self.domain = self.domain.observed
 
     # at minimum must implement ppf and pdf / pmf
+    is_discrete = False
+
     def pdf(self, x):
         raise NotImplementedError
     
@@ -146,6 +148,8 @@ class NoAtomsMixin:
     """ Adds pmf and pxf methods to a continuous distribution
     """
 
+    is_discrete = False
+
     def pmf(self, x):
         return np.zeros_like(x, dtype=np.float64)
     
@@ -162,6 +166,8 @@ class NoAtomsMixin:
 class NoDensityMixin:
     """ Adds pdf and pxf methods to a discrete distribution
     """
+
+    is_discrete = True
 
     def pdf(self, x):
         return np.zeros_like(x, dtype=np.float64)

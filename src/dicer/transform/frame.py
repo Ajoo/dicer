@@ -6,6 +6,7 @@ from typing import Hashable
 import numpy as np
 import pandas as pd
 
+from dicer._markers import PipelineMark, check_mark_name
 from dicer.domain import Column, Frame
 from dicer.transform._base import IdentityTransformation, Transformation
 
@@ -97,39 +98,42 @@ class FrameTransformation:
     """A fitted, replayable sequence of logical-column operations."""
 
     input_domain: Frame
-    transformations: tuple[FrameOperation, ...]
+    transformations: tuple[FrameOperation | PipelineMark, ...]
 
     def __post_init__(self):
-        if self.transformations and not isinstance(
-            self.transformations[0],
-            FrameOperation,
-        ):
+        if any(not isinstance(operation, (FrameOperation, PipelineMark))
+               for operation in self.transformations):
             current = self.input_domain
             operations = []
-            for name, transformation in self.transformations:
-                components = normalize_components(
-                    name,
-                    transformation.output_domain,
-                    input_components=current.components(name),
-                    replacing=True,
-                )
-                operation = FrameOperation(
-                    name,
-                    name,
-                    transformation,
-                    components,
-                )
+            for entry in self.transformations:
+                if isinstance(entry, PipelineMark):
+                    operations.append(entry)
+                    continue
+                if isinstance(entry, FrameOperation):
+                    operation = entry
+                else:
+                    name, transformation = entry
+                    components = normalize_components(
+                        name,
+                        transformation.output_domain,
+                        input_components=current.components(name),
+                        replacing=True,
+                    )
+                    operation = FrameOperation(name, name, transformation, components)
                 operations.append(operation)
                 current = current.with_field(
-                    name,
-                    name,
-                    transformation.output_domain,
-                    components,
+                    operation.source, operation.target,
+                    operation.transformation.output_domain, operation.output_components,
                 )
             object.__setattr__(self, 'transformations', tuple(operations))
 
         current = self.input_domain
+        marks = []
         for operation in self.transformations:
+            if isinstance(operation, PipelineMark):
+                check_mark_name(marks, operation.name)
+                marks.append(operation)
+                continue
             if operation.source not in current.columns:
                 raise ValueError(
                     f'Operation refers to unknown source {operation.source!r}.'
@@ -150,6 +154,8 @@ class FrameTransformation:
     def output_domain(self):
         current = self.input_domain
         for operation in self.transformations:
+            if isinstance(operation, PipelineMark):
+                continue
             current = current.with_field(
                 operation.source,
                 operation.target,
@@ -157,6 +163,20 @@ class FrameTransformation:
                 operation.output_components,
             )
         return current
+
+    def from_mark(self, name):
+        """Return the fitted frame transformation after a named boundary."""
+        current = self.input_domain
+        for index, operation in enumerate(self.transformations):
+            if isinstance(operation, PipelineMark):
+                if operation.name == name:
+                    return FrameTransformation(current, self.transformations[index + 1:])
+                continue
+            current = current.with_field(
+                operation.source, operation.target,
+                operation.transformation.output_domain, operation.output_components,
+            )
+        raise KeyError(f'Unknown pipeline mark {name!r}.')
 
     def __getitem__(self, name: Hashable) -> Transformation:
         """Return the fitted lineage from an original source to one output."""
@@ -166,6 +186,8 @@ class FrameTransformation:
         source = name
         lineage = None
         for operation in reversed(self.transformations):
+            if isinstance(operation, PipelineMark):
+                continue
             if operation.target != source:
                 continue
             if lineage is None:
@@ -185,13 +207,15 @@ class FrameTransformation:
 
     @property
     def operations(self):
-        return self.transformations
+        return tuple(operation for operation in self.transformations
+                     if not isinstance(operation, PipelineMark))
 
     @property
     def is_deterministic(self):
         return all(
             operation.transformation.is_deterministic
             for operation in self.transformations
+            if not isinstance(operation, PipelineMark)
         )
 
     @property
@@ -200,6 +224,7 @@ class FrameTransformation:
             operation.source == operation.target
             and operation.transformation.is_lossy
             for operation in self.transformations
+            if not isinstance(operation, PipelineMark)
         )
 
     def __call__(self, frame: pd.DataFrame, random_state=None) -> pd.DataFrame:
@@ -216,6 +241,8 @@ class FrameTransformation:
         prng = np.random.default_rng(random_state)
 
         for operation in self.transformations:
+            if isinstance(operation, PipelineMark):
+                continue
             values = current.extract(output, operation.source)
             transformed = operation.transformation.apply(values, random_state=prng)
             next_domain = current.with_field(
