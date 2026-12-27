@@ -7,7 +7,8 @@ from dicer.stats import (
     ReflectedDistribution, ScipyContinuous,
     TruncatedContinuousDistribution, as_distribution,
 )
-from dicer.transform.continuous import Digitize, FinitePrecisionDigitize
+from dicer.transform.continuous import Digitize
+from dicer.transform.fixed_point import FixedPointDigitize
 from dicer.tracking import register_infer, ColumnInferences, I
 
 
@@ -278,6 +279,9 @@ class FloatingPointInferences(ColumnInferences):
     def _interior_spikes(self, keys, counts, min_count, min_ratio):
         return counts >= min_count
 
+    def _quantile_bin_edges(self, edges):
+        return edges
+
     @I
     def quantile_discretize(
         domain, vals, num_bins,
@@ -419,7 +423,9 @@ class FloatingPointInferences(ColumnInferences):
         mandatory = np.sort(np.r_[
             np.unique(np.r_[model_bounds[0], atom_values, model_bounds[1]]), atom_values,
         ])
-        edges = _quantile_edges(continuous_vals, mandatory, num_bins)
+        edges = infer._quantile_bin_edges(
+            _quantile_edges(continuous_vals, mandatory, num_bins),
+        )
 
         piece_bins, distributions = None, None
         if continuous_vals.size and any(probabilities):
@@ -465,7 +471,22 @@ class FloatingPointInferences(ColumnInferences):
 @register_infer(domain.FixedPointColumn)
 class FixedPointInferences(FloatingPointInferences):
 
-    _digitizer = FinitePrecisionDigitize
+    _digitizer = FixedPointDigitize
+
+    def _quantile_bin_edges(self, edges):
+        precision = self.domain.precision
+        result = [edges[0]]
+        for i in range(1, len(edges) - 1):
+            edge = edges[i]
+            is_atom = edge == edges[i - 1] or edge == edges[i + 1]
+            if not is_atom:
+                index = np.ceil(np.nextafter(edge / precision, -np.inf))
+                edge = (index - .5) * precision
+                if edge <= result[-1] or edge >= edges[-1]:
+                    continue
+            result.append(edge)
+        result.append(edges[-1])
+        return np.asarray(result)
 
     def _atom_keys(self, values):
         return self.domain._to_indices(values)

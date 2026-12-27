@@ -42,11 +42,13 @@ fit = (
     FrameTracker.from_dataframe(train)
     .assume["income"].nonnegative()
     .infer["income"].fixed_point()                       # detects cents: 2 decimals
-    .infer["income"].quantile_discretize(32, right_tail="genpareto")
+    .transform["income"].to_floating().mark("continuous_income")
+    .infer["income"].quantile_discretize(32, right_tail="genpareto", left_bound="keep")
     .assume["occupancy"].ge(0.0)
     .assume["occupancy"].le(1.0)
     .transform["occupancy"].logit()
     .assume["city"].has_support(["lisbon", "porto", "faro"])
+    .infer["city"].missing()
     .transform["city"].one_hot_encode()
     .finish()
 )
@@ -63,7 +65,7 @@ probs = clf.predict_proba(test_t[features])                     # shape (1000, 3
 
 # ...becomes a per-row probability density over the original income scale.
 bins = FiniteSupportDistribution(pipeline.output_domain["income"], probs)
-income = pipeline["income"].pullback_distribution(bins, fixed_point=False)
+income = pipeline.from_mark("continuous_income")["income"].pullback_distribution(bins)
 
 income.logpdf(test["income"].to_numpy()).mean()   # -11.67  (true generating model: -11.62)
 income.ppf(0.5)[:3]                               # per-row medians: [66459, 54065, 50060]
@@ -94,7 +96,8 @@ In this example:
   largest income seen in training.
 - **The data's precision is part of the model.** dicer noticed that incomes are recorded
   in cents. By default the pulled-back distribution puts its mass on that
-  0.01 grid. `fixed_point=False` asks for the continuous density instead.
+  0.01 grid. The marked suffix starts after `to_floating()`, giving the
+  continuous density instead.
 
 ## Installation
 
@@ -433,13 +436,47 @@ pipeline.output_domain
 # city                 one-hot[3]
 ```
 
+### Marking a pipeline boundary
+
+Use `mark(name)` while building a tracker to name its current state. After
+fitting, `from_mark(name)` returns the transformation from that boundary to
+the final output. The original transformation still starts at the original
+input.
+
+```python
+import pandas as pd
+from dicer import FrameTracker
+from dicer.stats import FiniteSupportDistribution
+
+source = pd.DataFrame({
+    "red": [1, 0, 0], "blue": [0, 1, 0], "green": [0, 0, 1],
+})
+fit = (
+    FrameTracker.from_dataframe(source)
+    .assume(["red", "blue", "green"], into="color").one_hot()
+    .transform["color"].to_categorical()
+    .mark("categorical")
+    .transform["color"].encode()
+    .finish()
+)
+
+suffix = fit.transformation.from_mark("categorical")
+q = FiniteSupportDistribution(suffix.output_domain["color"], [0.2, 0.3, 0.5])
+colors = suffix["color"].pullback_distribution(q)  # over categorical values
+```
+
+A frame mark captures the position of the whole frame; index the returned
+suffix for a column lineage. `ColumnTracker` also supports `mark` and
+`from_mark`. Marks must have unique names, and a mark at the end returns an
+identity transformation.
+
 ### Moving distributions through the pipeline
 
 Indexing a fitted pipeline by output column gives that column's composed
 transformation, from the raw input to the final output:
 
 ```python
-pipeline["income"]       # the fitted Digitize (bin edges + tail models)
+pipeline["income"]       # conversion followed by fitted digitization
 pipeline["occupancy"]    # the logit map
 ```
 
@@ -466,22 +503,47 @@ prior.probabilities           # array of 32 bin probabilities, summing to 1
 
 # Batched categorical predictions -> batched densities (one per row).
 bins = FiniteSupportDistribution(pipeline.output_domain["income"], probs)  # (n, 32)
-income = pipeline["income"].pullback_distribution(bins, fixed_point=False)
+income = pipeline.from_mark("continuous_income")["income"].pullback_distribution(bins)
 ```
 
-Pulled-back distributions support `pdf`/`logpdf`, `pmf`, `cdf`, `ppf`, `rvs`
-and `mean`. Mass is conserved exactly. For a fixed-point column, the default
-(lattice) pullback and the `fixed_point=False` (continuous) pullback differ
-by the grid spacing: the `pmf` of the first equals the `pdf` of the second
-times 0.01.
+Floating-point operations on a fixed-point column use a `to_floating()` step.
+The full pullback rounds the reconstruction to the source grid, which can move
+a value into a neighboring bin. The direct fixed-point digitizer instead
+reconstructs on grid points belonging to the requested bin. To fit and evaluate
+a continuous model with `pdf`, mark the boundary after `to_floating()` and
+pull back through that suffix.
 
 To reconstruct individual values rather than whole distributions, use a lossy step's
 stochastic inverse directly:
 
 ```python
 pipeline["income"].inverse.apply(np.array([0, 15, 31]), random_state=0)
-# array([ 11939.71,  49731.26, 142877.5 ])   # one draw per code, on the cents grid
+# array([ 17242.82,  50504.18, 152846.5 ])   # one draw per code, on the cents grid
 ```
+
+### Fixed-point reconstruction
+
+`to_floating()` keeps recorded values unchanged and changes their domain to
+floating point. Its inverse rounds to the original fixed-point grid. Floating
+operations on a fixed-point column insert this conversion by default; you can
+also add it explicitly to mark the continuous starting point:
+
+```python
+from dicer import ColumnTracker
+from dicer.domain import FixedPointColumn
+
+fit = (ColumnTracker(FixedPointColumn(2, 0, 1))
+       .transform.to_floating().mark("continuous")
+       .transform.round(1).finish())
+t = fit.transformation
+law = t.inverse.conditional(0.3)
+law.pmf([0.25, 0.26, 0.35])  # [0.05, 0.1, 0.05]
+continuous = t.from_mark("continuous").inverse.conditional(0.3)
+continuous.pdf(0.3)  # 10
+```
+
+`to_int()` instead converts grid values to integer indices. Use `dequantize()`
+when the measurement model calls for spreading a recorded value over a cell.
 
 ### Single columns and bare domains
 
@@ -523,7 +585,7 @@ sense for its current domain.
 | Domain | `assume` | `transform` | `infer` |
 |---|---|---|---|
 | Floating point | `ge`, `le`, `nonnegative`, `nonpositive`, `fixed_point` | `affine`, `map`, `log`, `exp`, `logit`, `expit`, `probit`, `invprobit`, `softsign`, `tanh`, `atanh`, `piecewise_affine`, `generalized_piecewise_affine`, `clip`, `round`, `digitize` | `nonnegative`, `lb`, `ub`, `fixed_point`, `standardize`, `min_max_scale`, `clip`, `to_quantiles`, `quantile_discretize` |
-| Fixed point | as floating point | as floating point, plus `to_int`, `dequantize` | as floating point |
+| Fixed point | as floating point | as floating point, plus `to_floating`, `to_int`, `dequantize` | as floating point |
 | Integer | `ge`, `gt`, `le`, `lt`, `nonnegative`, `nonpositive` | `affine`, `clip`, `digitize`, `encode`, `to_fixed_point`, `as_unordered` | `nonnegative`, `lb`, `ub`, `clip`, `quantile_discretize` |
 | Generic (object) | `has_support` | — | `to_categorical` |
 | Finite unordered | — | `encode`, `one_hot_encode`, `to_categorical` | `conditional_rates` |

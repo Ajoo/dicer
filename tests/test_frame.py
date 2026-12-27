@@ -500,17 +500,16 @@ def test_frame_column_pullback_can_select_continuous_reconstruction():
         .assume['a'].fixed_point(2)
         .assume['a'].ge(0.0)
         .assume['a'].le(1.0)
+        .transform['a'].to_floating().mark('continuous')
         .transform['a'].affine(2.0, 1.0)
         .finish()
     )
     transformation = fit.transformation['a']
     output_distribution = uniform(loc=1.0, scale=2.0)
 
-    with pytest.raises(ValueError, match="reachable outputs"):
-        transformation.pullback_distribution(output_distribution)
-    continuous = transformation.pullback_distribution(
+    assert transformation.pullback_distribution(output_distribution).pmf(.5) == pytest.approx(.01)
+    continuous = fit.transformation.from_mark('continuous')['a'].pullback_distribution(
         output_distribution,
-        fixed_point=False,
     )
 
     assert continuous.domain == FloatingPointColumn(0.0, 1.0)

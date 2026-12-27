@@ -397,7 +397,7 @@ class FixedPointColumn(FinitePrecisionMixin, ContinuousColumn):
     decimals: int
     rtol: float = 1e-3
     atol: float = 1e-8
-    
+
     def __init__(
         self,
         digits,
