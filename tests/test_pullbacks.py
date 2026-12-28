@@ -5,9 +5,7 @@ from scipy.integrate import trapezoid
 
 from dicer import domain as d
 from dicer.stats import Delta, FiniteOrderedSupportDistribution, as_distribution
-from dicer.transform._base import (
-    FixedPointReconstruction,
-)
+from dicer.transform._base import SeriesTransformation
 from dicer.transform.continuous import (
     AtomicScaledPushedForwardDistribution,
     ClippedPushedForwardDistribution,
@@ -25,6 +23,11 @@ from dicer.transform.continuous import (
 # ===========================================================================
 # ClippedPushedForwardDistribution
 # ===========================================================================
+
+def floating_part(transform):
+    steps = transform.transformations[1:]
+    return steps[0] if len(steps) == 1 else SeriesTransformation(steps[0].input_domain, steps)
+
 
 def test_clip_pushforward_has_boundary_atoms_and_interior_density():
     output_domain, clip = (
@@ -268,7 +271,7 @@ def test_rounded_cdf_midpoint_atoms_between_grid_points_and_batched_queries(digi
     else:
         tolerance = rounded.domain.rtol * step + rounded.domain.atol
         np.testing.assert_allclose(
-            rounded.cdf(np.array([[-.5], [.5]]) * tolerance), [[.6, .9], [.6, .9]],
+            rounded.cdf(np.array([[-.5], [.5]]) * tolerance), [[.1, .4], [.6, .9]],
         )
 
 
@@ -321,23 +324,18 @@ def test_to_int_pushforward_and_atomic_pullback():
 def test_affine_on_fixed_point_propagates_continuous_and_atomic_measures():
     domain = d.FixedPointColumn(2, -1.0, 1.0)
     _, transform = domain.transform.affine(2.0, 1.0).unpack()
-    assert isinstance(transform.inverse, FixedPointReconstruction)
-    raw_inverse = transform.inverse.resolve(fixed_point=False)
-    lattice_inverse = transform.inverse.resolve(fixed_point=True)
+    raw_inverse = floating_part(transform).inverse
+    lattice_inverse = transform.inverse
     assert lattice_inverse.output_domain == transform.input_domain
-    assert raw_inverse.inverse is transform
     assert not hasattr(transform, '_mathematical_inverse')
     assert transform.inverse.output_domain == domain
-    assert transform.inverse.output_domain_for(
-        fixed_point=False
-    ) == d.FloatingPointColumn(-1.0, 1.0)
+    assert raw_inverse.output_domain == d.FloatingPointColumn(-1.0, 1.0)
 
     y = np.array([0.004, 1.006])
-    with pytest.raises(ValueError, match='no fixed-point preimage'):
-        transform.inverse(y)
+    np.testing.assert_allclose(transform.inverse(y), [-.5, 0.])
     np.testing.assert_allclose(transform.inverse([0., 1.]), [-.5, 0.])
     np.testing.assert_allclose(
-        transform.inverse(y, fixed_point=False),
+        raw_inverse(y),
         [-0.498, 0.003],
     )
 
@@ -349,13 +347,9 @@ def test_affine_on_fixed_point_propagates_continuous_and_atomic_measures():
         continuous.cdf(np.array([-0.01, 0.01])),
         np.array([0.2475, 0.2525]),
     )
-    with pytest.raises(ValueError, match='reachable lattice'):
-        transform.pullback_distribution(continuous)
+    assert transform.pullback_distribution(continuous).pmf(0.) == pytest.approx(.005)
 
-    continuous_reconstruction = transform.pullback_distribution(
-        continuous,
-        fixed_point=False,
-    )
+    continuous_reconstruction = floating_part(transform).pullback_distribution(continuous)
     assert continuous_reconstruction.domain == d.FloatingPointColumn(-1.0, 1.0)
     x = np.array([-0.5, 0.0, 0.5])
     np.testing.assert_allclose(
@@ -367,10 +361,7 @@ def test_affine_on_fixed_point_propagates_continuous_and_atomic_measures():
         0.0,
     )
 
-    continuous_through_inverse = transform.inverse.pushforward_distribution(
-        continuous,
-        fixed_point=False,
-    )
+    continuous_through_inverse = raw_inverse.pushforward_distribution(continuous)
     np.testing.assert_allclose(
         continuous_through_inverse.pdf(x),
         continuous_reconstruction.pdf(x),
@@ -393,27 +384,21 @@ def test_piecewise_affine_has_exact_and_continuous_reconstruction():
         np.array([-2.0, 0.0, 3.0]),
     ).unpack()
 
-    assert isinstance(transform.inverse, FixedPointReconstruction)
-    raw_inverse = transform.inverse.resolve(fixed_point=False)
-    lattice_inverse = transform.inverse.resolve(fixed_point=True)
+    raw_inverse = floating_part(transform).inverse
+    lattice_inverse = transform.inverse
     assert lattice_inverse.output_domain == transform.input_domain
-    assert raw_inverse.inverse is transform
     assert transform.inverse.output_domain == domain
 
     output_distribution = uniform(-2.0, 5.0)
-    with pytest.raises(ValueError, match='reachable outputs'):
-        transform.pullback_distribution(output_distribution)
+    assert transform.pullback_distribution(output_distribution).pmf(0.) > 0.
     x = np.array([-0.5, 0.0, 0.5])
     np.testing.assert_allclose(transform.inverse(transform(x)), x)
-    continuous_pulled = transform.pullback_distribution(
-        output_distribution,
-        fixed_point=False,
-    )
+    continuous_pulled = floating_part(transform).pullback_distribution(output_distribution)
     assert continuous_pulled.domain == d.FloatingPointColumn(-1.0, 1.0)
     np.testing.assert_allclose(continuous_pulled.pdf(x), [0.4, 0.6, 0.6])
 
 
-def test_fixed_point_option_propagates_through_series():
+def test_marked_floating_suffix_reconstructs_through_series():
     _, transform = (
         d.FixedPointColumn(2, 0.0, 1.0)
         .transform.affine(2.0, 1.0)
@@ -422,26 +407,22 @@ def test_fixed_point_option_propagates_through_series():
     )
     output_distribution = uniform(2.0, 18.0)
 
-    with pytest.raises(ValueError, match="reachable outputs"):
-        transform.pullback_distribution(output_distribution)
-    continuous = transform.pullback_distribution(
-        output_distribution,
-        fixed_point=False,
-    )
+    assert transform.pullback_distribution(output_distribution).pmf(.5) > 0.
+    continuous = floating_part(transform).pullback_distribution(output_distribution)
 
     assert continuous.domain == d.FloatingPointColumn(0.0, 1.0)
     assert continuous.pdf(0.5) > 0.0
     assert continuous.pmf(0.5) == 0.0
 
 
-def test_fixed_point_inverse_requires_boolean_fixed_point_option():
+def test_removed_fixed_point_runtime_option_is_rejected():
     _, transform = (
         d.FixedPointColumn(2, -1.0, 1.0)
         .transform.affine(2.0, 1.0)
         .unpack()
     )
 
-    with pytest.raises(TypeError, match='fixed_point must be a boolean'):
+    with pytest.raises(TypeError, match='fixed_point'):
         transform.inverse(0.0, fixed_point='yes')
 
 
@@ -841,25 +822,18 @@ class TestGeneralizedPiecewiseAffineDistributionMapping:
             np.array([0.0, 0.5, 1.0]),
         ).unpack()
 
-        assert isinstance(transform.inverse, FixedPointReconstruction)
-        raw_inverse = transform.inverse.resolve(fixed_point=False)
-        lattice_inverse = transform.inverse.resolve(fixed_point=True)
+        raw_inverse = floating_part(transform).inverse
+        lattice_inverse = transform.inverse
         assert isinstance(raw_inverse, GeneralizedPiecewiseAffine)
         assert lattice_inverse.output_domain == transform.input_domain
         assert raw_inverse.output_domain == d.FloatingPointColumn(-10.0, 10.0)
         assert transform.inverse.output_domain == source_domain
-        assert transform.inverse.output_domain_for(
-            fixed_point=False
-        ) == d.FloatingPointColumn(-10.0, 10.0)
+        assert raw_inverse.output_domain == d.FloatingPointColumn(-10.0, 10.0)
         np.testing.assert_allclose(transform.inverse([0.0, 1.0]), [-1.0, 1.0])
 
-        with pytest.raises(ValueError, match="reachable outputs"):
-            transform.pullback_distribution(uniform())
+        assert transform.pullback_distribution(uniform()).pmf(0.) > 0.
 
-        continuous = transform.pullback_distribution(
-            uniform(),
-            fixed_point=False,
-        )
+        continuous = floating_part(transform).pullback_distribution(uniform())
         assert continuous.domain == d.FloatingPointColumn(-10.0, 10.0)
         assert continuous.pdf(0.0) == pytest.approx(0.5)
         assert continuous.pmf(0.0) == 0.0

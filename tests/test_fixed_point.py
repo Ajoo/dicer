@@ -197,29 +197,29 @@ def test_fixed_point_tracked_clipping_accepts_original_endpoint_aliases(dtype):
     assert np.all(fit.data[-60:] == transform.output_domain.ub)
 
 
-def test_fixed_point_scaled_atom_membership_uses_integer_bounds():
+def test_fixed_point_scaled_atom_membership_uses_exact_grid_values():
     _, transform = IntegerColumn(-3, 3).transform.to_fixed_point(1).unpack()
     distribution = transform.pushforward_distribution(randint(-3, 4))
     aliases = np.array([np.nextafter(-.3, -np.inf), .1 + .2])
-    np.testing.assert_allclose(distribution.pmf(aliases), [1 / 7, 1 / 7])
-    np.testing.assert_allclose(distribution.cdf(aliases), [1 / 7, 1.])
+    np.testing.assert_allclose(distribution.pmf(aliases), [0, 0])
+    np.testing.assert_allclose(distribution.cdf(aliases), [0, 1.])
     tolerance = distribution.domain.rtol * distribution.domain.precision + distribution.domain.atol
     aliases = np.array([-.3, .3]) + np.array([-.5, -.5]) * tolerance
-    np.testing.assert_allclose(distribution.pmf(aliases), [1 / 7, 1 / 7])
-    np.testing.assert_allclose(distribution.cdf(aliases), [1 / 7, 1.])
+    np.testing.assert_allclose(distribution.pmf(aliases), [0, 0])
+    np.testing.assert_allclose(distribution.cdf(aliases), [0, 6 / 7])
 
 
-def test_rounded_point_mass_uses_canonical_coordinates_for_aliases():
+def test_rounded_point_mass_distinguishes_nearby_values():
     source_domain = FloatingPointColumn(0., 1.)
     _, transform = source_domain.transform.round(1).unpack()
     distribution = transform.pushforward_distribution(Delta(source_domain, .25))
     aliases = np.array([np.nextafter(.2, -np.inf), .2, np.nextafter(.2, np.inf)])
-    np.testing.assert_array_equal(distribution.pmf(aliases), [1., 1., 1.])
-    np.testing.assert_array_equal(distribution.cdf(aliases), [1., 1., 1.])
+    np.testing.assert_array_equal(distribution.pmf(aliases), [0., 1., 0.])
+    np.testing.assert_array_equal(distribution.cdf(aliases), [0., 1., 1.])
     tolerance = distribution.domain.rtol * distribution.domain.precision + distribution.domain.atol
     aliases = .2 + np.array([-.5, 0., .5]) * tolerance
-    np.testing.assert_array_equal(distribution.pmf(aliases), [1., 1., 1.])
-    np.testing.assert_array_equal(distribution.cdf(aliases), [1., 1., 1.])
+    np.testing.assert_array_equal(distribution.pmf(aliases), [0., 1., 0.])
+    np.testing.assert_array_equal(distribution.cdf(aliases), [0., 1., 1.])
     outside = .2 + np.array([-2., 2.]) * tolerance
     np.testing.assert_array_equal(distribution.pmf(outside), [0., 0.])
     np.testing.assert_array_equal(distribution.cdf(outside), [0., 1.])

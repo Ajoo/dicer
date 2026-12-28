@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, NamedTuple, Any
 import numpy as np
 
 from dicer import domain as d
+from dicer._markers import PipelineMark, check_mark_name
 from dicer.domain import Column, Frame
 from dicer.missing import (
     native_missing_value,
@@ -334,6 +335,13 @@ class Tracker:
     @property
     def transformations(self): # to be implemented by subclass
         raise NotImplementedError
+
+    def mark(self, name):
+        """Mark the current pipeline boundary for later retrieval."""
+        check_mark_name(self._tracked_transformations, name)
+        tracker = self.copy()
+        tracker._tracked_transformations.append(PipelineMark(name))
+        return tracker
     
     def unpack(self, name=None):
         if name:
@@ -412,16 +420,37 @@ class ColumnTracker(Tracker):
         steps = []
         restricted = domain
         for transformation in reversed(self._tracked_transformations):
+            if isinstance(transformation, PipelineMark):
+                steps.append(transformation)
+                continue
             step = transformation.restrict_output_domain(restricted)
             steps.append(step)
             restricted = step.input_domain
+        steps.reverse()
+        current = restricted
+        for index, transformation in enumerate(steps):
+            if isinstance(transformation, PipelineMark):
+                continue
+            if transformation.input_domain != current:
+                transformation = transformation.restrict_input_domain(current)
+                steps[index] = transformation
+            current = transformation.output_domain
+        if self._tracked_data is not None:
+            current.validate(self._tracked_data)
         tracker = self.copy()
-        tracker._tracked_domain = domain
-        tracker._tracked_transformations = list(reversed(steps))
+        tracker._tracked_domain = current
+        tracker._tracked_transformations = steps
         return tracker
 
     @property
     def transformations(self):
+        if any(isinstance(step, PipelineMark) for step in self._tracked_transformations):
+            from dicer.transform._base import SeriesTransformation
+
+            first = next((step for step in self._tracked_transformations
+                          if not isinstance(step, PipelineMark)), None)
+            domain = self._tracked_domain if first is None else first.input_domain
+            return SeriesTransformation(domain, list(self._tracked_transformations))
         return _merge_transformations(self._tracked_transformations)
     
     def _apply_transform(self, t):
@@ -495,8 +524,15 @@ class FrameTracker(Tracker):
         self._consumed = True
         return next_tracker
 
+    def mark(self, name):
+        self._ensure_active()
+        check_mark_name(self._tracked_transformations, name)
+        tracker = self._advance()
+        tracker._tracked_transformations.append(PipelineMark(name))
+        return tracker
+
     def _with_domain(self, domain):
-        if not self._tracked_transformations:
+        if not any(not isinstance(step, PipelineMark) for step in self._tracked_transformations):
             next_tracker = self._advance(domain)
             next_tracker._tracked_input_domain = domain
             return next_tracker
@@ -509,6 +545,8 @@ class FrameTracker(Tracker):
         # Walk field versions backward; a derived field leaves its source alive.
         for index in range(len(operations) - 1, -1, -1):
             operation = operations[index]
+            if isinstance(operation, PipelineMark):
+                continue
             output = pending.pop(operation.target, None)
             if output is None:
                 continue
@@ -529,6 +567,8 @@ class FrameTracker(Tracker):
         current = input_domain
         # Reconcile all consumers, including siblings of a restricted field.
         for index, operation in enumerate(operations):
+            if isinstance(operation, PipelineMark):
+                continue
             transformation = operation.transformation
             if transformation.input_domain != current[operation.source]:
                 transformation = transformation.restrict_input_domain(current[operation.source])

@@ -397,7 +397,7 @@ class FixedPointColumn(FinitePrecisionMixin, ContinuousColumn):
     decimals: int
     rtol: float = 1e-3
     atol: float = 1e-8
-    
+
     def __init__(
         self,
         digits,
@@ -431,11 +431,12 @@ class FixedPointColumn(FinitePrecisionMixin, ContinuousColumn):
 
     def _floor_indices(self, values):
         """Return the last lattice index at or below each value."""
-        scaled = np.asarray(values, dtype=float) * 10 ** self.decimals
-        nearest = np.rint(scaled)
-        tolerance = self.rtol + self.atol * 10 ** self.decimals
-        on_grid = np.isclose(scaled, nearest, rtol=0, atol=tolerance)
-        return np.where(on_grid, nearest, np.floor(scaled))
+        values = np.asarray(values, dtype=float)
+        indices = np.floor(values * 10 ** self.decimals)
+        # Multiplication can round across a grid point. Compare with the
+        # actual represented grid values to determine which side x is on.
+        indices = np.where(self._from_indexes(indices) > values, indices - 1, indices)
+        return np.where(self._from_indexes(indices + 1) <= values, indices + 1, indices)
 
     def _bound_index(self, value, rounding):
         if not isfinite(value):

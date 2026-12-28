@@ -14,6 +14,34 @@ from dicer.transform.integer import (
 )
 
 
+def test_unbounded_integer_digitizer_statistics():
+    from scipy.stats import skellam
+
+    base = as_distribution(skellam(3, 3))
+    transform = d.IntegerColumn().transform.digitize(
+        [0], piece_bins=[0, 1, 2], piece_distributions=[base, base],
+    ).finish().transformation
+    code_law = FiniteOrderedSupportDistribution(transform.output_domain, [.3, .7])
+    laws = [transform.inverse.conditional(0), transform.pullback_distribution(code_law)]
+    grid = np.arange(-50, 51)
+    for law in laws:
+        probabilities = law.pmf(grid)
+        mean = np.sum(grid * probabilities)
+        np.testing.assert_allclose(law.mean(), mean, atol=1e-9)
+        np.testing.assert_allclose(law.moment(2), np.sum(grid ** 2 * probabilities), atol=1e-9)
+        np.testing.assert_allclose(law.var(), np.sum((grid - mean) ** 2 * probabilities), atol=1e-9)
+
+
+def test_bounded_integer_digitizer_pullback_statistics():
+    transform = d.IntegerColumn(0, 4).transform.digitize([2]).finish().transformation
+    code_law = FiniteOrderedSupportDistribution(transform.output_domain, [.4, .6])
+    law = transform.pullback_distribution(code_law)
+    assert law.mean() == pytest.approx(2)
+    assert law.var() == pytest.approx(2)
+    assert law.moment(2) == pytest.approx(6)
+    assert law.expect(lambda x: x ** 3) == pytest.approx(20)
+
+
 @pytest.mark.parametrize(
     ('input_domain', 'a', 'b', 'output_domain', 'values', 'expected'),
     [
@@ -407,8 +435,9 @@ def test_fixed_point_shares_integer_dequantization(digits, bounded):
                                    np.arange(-3.5, 6)*h)
         continuous = as_distribution(uniform(output.lb, output.ub-output.lb))
         atomic = transform.inverse.pushforward_distribution(continuous)
-        np.testing.assert_allclose(atomic.pmf(np.arange(-3, 6)*h), 1/9)
-        np.testing.assert_allclose(atomic.cdf(np.arange(-3, 6)*h), np.arange(1, 10)/9)
+        grid = source._from_indexes(np.arange(-3, 6))
+        np.testing.assert_allclose(atomic.pmf(grid), 1/9)
+        np.testing.assert_allclose(atomic.cdf(grid), np.arange(1, 10)/9)
 
 
 def test_shared_dequantization_custom_bounds():
