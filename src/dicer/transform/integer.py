@@ -11,9 +11,11 @@ from dicer import domain
 from dicer.stats import (
     Distribution,
     Delta,
+    DiscreteMomentsMixin,
     DiscreteOrderedDistribution,
     FiniteOrderedSupportDistribution,
     NoDensityMixin,
+    _grid_expect,
     as_distribution,
 )
 from dicer.tracking import ColumnTransformations, T, register_transform
@@ -327,7 +329,7 @@ class DiscreteInverseDigitize(FiberInverseDigitize):
         )
 
 
-class ConditionalIntegerDistribution(DiscreteOrderedDistribution):
+class ConditionalIntegerDistribution(DiscreteMomentsMixin, DiscreteOrderedDistribution):
     """A base distribution conditioned on an unbounded integer fiber."""
 
     def __init__(self, base, lower, upper):
@@ -370,8 +372,12 @@ class ConditionalIntegerDistribution(DiscreteOrderedDistribution):
         q = np.maximum(q, np.nextafter(0.0, 1.0))
         return self.ppf(q).astype(np.int64)
 
+    def expect(self, func=None):
+        return _grid_expect(self, self.domain.lb, self.domain.ub,
+                            np.asarray, np.asarray, func)
 
-class DiscreteDigitizeReconstruction(NoDensityMixin, PushedForwardDistribution):
+
+class DiscreteDigitizeReconstruction(DiscreteMomentsMixin, NoDensityMixin, PushedForwardDistribution):
     """A mixture over disjoint, ordered bin distributions without a grid-sized table."""
 
     def _evaluate(self, method, codes, values):
@@ -406,6 +412,27 @@ class DiscreteDigitizeReconstruction(NoDensityMixin, PushedForwardDistribution):
         result = np.where((q > 0) & (self.cdf(previous) >= q), previous, result)
         result = np.where(self.cdf(result) < q, following, result)
         return np.where(valid, result, np.nan)
+
+    def expect(self, func=None):
+        result = np.zeros(self.shape, dtype=float)
+        for code, fiber in enumerate(self.transformation._fibers):
+            weight = np.asarray(self.dist.pmf(code))
+            if fiber is not None and np.any(weight > 0):
+                result += np.multiply(weight, fiber.expect(func),
+                                      out=np.zeros_like(weight, dtype=float), where=weight > 0)
+        return result
+
+    def var(self):
+        mean = self.mean()
+        result = np.zeros(self.shape, dtype=float)
+        for code, fiber in enumerate(self.transformation._fibers):
+            weight = np.asarray(self.dist.pmf(code))
+            if fiber is not None and np.any(weight > 0):
+                fiber_mean = fiber.expect()
+                fiber_var = fiber.expect(lambda x: (x - fiber_mean) ** 2)
+                result += np.multiply(weight, fiber_var + (fiber_mean - mean) ** 2,
+                                      out=np.zeros_like(result), where=weight > 0)
+        return result
 
 
 @register_transform(domain.IntegerColumn)

@@ -201,6 +201,50 @@ class DiscreteOrderedDistribution(NoDensityMixin, OrderedDistribution):
     pass
 
 
+class DiscreteMomentsMixin:
+    """Moments derived from a discrete distribution's expectation."""
+
+    def mean(self):
+        return self.expect()
+
+    def var(self):
+        mean = self.mean()
+        return self.expect(lambda x: (x - mean) ** 2)
+
+    def moment(self, order):
+        if not isinstance(order, (int, np.integer)) or order < 0:
+            raise ValueError('Moment order must be a nonnegative integer.')
+        return self.expect(lambda x: x ** order)
+
+
+def _grid_expect(distribution, first, last, from_indices, to_indices, func=None):
+    """Sum a scalar grid law, in chunks for finite and adaptively for infinite grids."""
+    if func is None:
+        func = lambda x: x
+    if np.isfinite(first) and np.isfinite(last):
+        total = 0.0
+        for start in range(int(first), int(last) + 1, 65536):
+            indices = np.arange(start, min(start + 65536, int(last) + 1))
+            values = from_indices(indices)
+            total += np.sum(func(values) * distribution.pmf(values))
+        return total
+
+    from scipy.stats import rv_discrete
+
+    class GridIndices(rv_discrete):
+        def _pmf(self, indices):
+            return distribution.pmf(from_indices(indices))
+
+        def _cdf(self, indices):
+            return distribution.cdf(from_indices(indices))
+
+        def _ppf(self, q):
+            return to_indices(distribution.ppf(q))
+
+    grid = GridIndices(a=first, b=last)
+    return grid.expect(lambda indices: func(from_indices(indices)), maxcount=100000)
+
+
 class TruncatedContinuousDistribution(ContinuousDistribution):
     """A scalar continuous law conditioned on a finite or infinite interval."""
 
@@ -259,6 +303,18 @@ class TruncatedContinuousDistribution(ContinuousDistribution):
             func = lambda x: x
         value = quad(lambda x: func(x) * self.pdf(x), lower, upper)[0]
         return value / (self.cdf(upper) - self.cdf(lower)) if conditional else value
+
+    def mean(self):
+        return self.expect()
+
+    def var(self):
+        mean = self.mean()
+        return self.expect(lambda x: (x - mean) ** 2)
+
+    def moment(self, order):
+        if not isinstance(order, (int, np.integer)) or order < 0:
+            raise ValueError('Moment order must be a nonnegative integer.')
+        return self.expect(lambda x: x ** order)
 
 
 class DiscreteGenPareto(DiscreteOrderedDistribution):
@@ -570,6 +626,12 @@ class FiniteSupportDistribution(NoDensityMixin):
     def pmf(self, x):
         idx = self.domain.index(x)
         return _take_over_last(self.probabilities, idx)
+
+    def expect(self, func=None):
+        values = self.domain.values
+        if func is None:
+            func = lambda x: x
+        return np.sum(self.probabilities * func(values), axis=-1)
     
     def rvs(self, size=None, random_state=None):
         """Draw random variates from the finite support distribution.

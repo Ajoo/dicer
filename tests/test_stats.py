@@ -31,6 +31,9 @@ def test_truncated_continuous_distribution_is_normalized_and_invertible(lower, u
     np.testing.assert_allclose(law.cdf(x), reference.cdf(x), atol=1e-12)
     np.testing.assert_allclose(law.ppf(q), reference.ppf(q), rtol=1e-12)
     np.testing.assert_allclose(law.expect(), reference.mean(), rtol=1e-12)
+    np.testing.assert_allclose(law.mean(), reference.mean(), rtol=1e-12)
+    np.testing.assert_allclose(law.var(), reference.var(), rtol=1e-10)
+    np.testing.assert_allclose(law.moment(2), reference.moment(2), rtol=1e-12)
     assert law.pdf(lower - 1.) == law.pdf(upper + 1.) == 0.
 
 

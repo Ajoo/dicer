@@ -14,6 +14,24 @@ from dicer.transform.integer import (
 )
 
 
+def test_unbounded_integer_digitizer_statistics():
+    from scipy.stats import skellam
+
+    base = as_distribution(skellam(3, 3))
+    transform = d.IntegerColumn().transform.digitize(
+        [0], piece_bins=[0, 1, 2], piece_distributions=[base, base],
+    ).finish().transformation
+    code_law = FiniteOrderedSupportDistribution(transform.output_domain, [.3, .7])
+    laws = [transform.inverse.conditional(0), transform.pullback_distribution(code_law)]
+    grid = np.arange(-50, 51)
+    for law in laws:
+        probabilities = law.pmf(grid)
+        mean = np.sum(grid * probabilities)
+        np.testing.assert_allclose(law.mean(), mean, atol=1e-9)
+        np.testing.assert_allclose(law.moment(2), np.sum(grid ** 2 * probabilities), atol=1e-9)
+        np.testing.assert_allclose(law.var(), np.sum((grid - mean) ** 2 * probabilities), atol=1e-9)
+
+
 @pytest.mark.parametrize(
     ('input_domain', 'a', 'b', 'output_domain', 'values', 'expected'),
     [
