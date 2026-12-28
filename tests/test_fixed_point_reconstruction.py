@@ -168,6 +168,33 @@ def test_digitize_quantiles_at_cdf_jumps():
     np.testing.assert_allclose(law.ppf(law.cdf(grid)), grid, atol=1e-14)
 
 
+def test_fixed_point_distribution_queries_do_not_snap_to_the_grid():
+    from dicer.domain import FloatingPointColumn
+    from scipy.stats import randint
+
+    fixed = FixedPointColumn(1, 0, 1)
+    digitize = fixed.transform.digitize([.6]).finish().transformation
+    rounded = FloatingPointColumn(0, 1).transform.round(1).finish().transformation
+    to_int = fixed.transform.to_int().finish().transformation
+    laws = [
+        digitize.inverse.conditional(0),
+        digitize.pullback_distribution(
+            FiniteOrderedSupportDistribution(digitize.output_domain, [.5, .5])
+        ),
+        rounded.pushforward_distribution(uniform(0, 1)),
+        to_int.pullback_distribution(randint(0, 11)),
+    ]
+    point = .3
+    queries = [np.nextafter(point, -np.inf), point, np.nextafter(point, np.inf)]
+    for law in laws:
+        mass = law.pmf(point)
+        assert mass > 0
+        np.testing.assert_allclose(law.pmf(queries), [0, mass, 0])
+        below, at, above = law.cdf(queries)
+        assert at - below == pytest.approx(mass)
+        assert above == pytest.approx(at)
+
+
 def test_fixed_point_round_pushes_continuous_distributions_as_floats():
     t = FixedPointColumn(2, 0, 1).transform.round(1).finish().transformation
     law = t.pushforward_distribution(uniform(0, 1))
