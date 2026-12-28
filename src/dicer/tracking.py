@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, NamedTuple, Any
 import numpy as np
 
 from dicer import domain as d
+from dicer._markers import PipelineMark, check_mark_name
 from dicer.domain import Column, Frame
 from dicer.missing import (
     native_missing_value,
@@ -141,10 +142,6 @@ class ColumnInferences(Descriptor):
 
 
 class ColumnTransformations(Descriptor):
-    def _inverse_projection(self, other_domain):
-        assert self.domain.observed == other_domain
-        return None
-
     def fill_missing(self, fill_value):
         from dicer.transform.missing import FillMissing
 
@@ -154,33 +151,6 @@ class ColumnTransformations(Descriptor):
         from dicer.transform.missing import MissingIndicator
 
         return self._finalize_transform(MissingIndicator(self.domain))
-
-
-def _descriptor_domain(domain_or_tracker):
-    if isinstance(domain_or_tracker, Tracker):
-        return domain_or_tracker.unpack('domain')
-    return domain_or_tracker
-
-
-def _assumptions_for(domain_or_tracker):
-    descriptor_domain = _descriptor_domain(domain_or_tracker)
-    if isinstance(descriptor_domain, Column):
-        descriptor_domain = descriptor_domain.observed
-    return descriptor_domain._Assumptions(domain_or_tracker)
-
-
-def _transformations_for(domain_or_tracker):
-    descriptor_domain = _descriptor_domain(domain_or_tracker)
-    if isinstance(descriptor_domain, Column):
-        descriptor_domain = descriptor_domain.observed
-    return descriptor_domain._Transformations(domain_or_tracker)
-
-
-def _inferences_for(domain_or_tracker):
-    descriptor_domain = _descriptor_domain(domain_or_tracker)
-    if isinstance(descriptor_domain, Column):
-        descriptor_domain = descriptor_domain.observed
-    return descriptor_domain._Inferences(domain_or_tracker)
 
 
 # ----------  Decorators for methods of Descriptor Classes ------------
@@ -217,15 +187,6 @@ def T(transformation_method):
         if isinstance(t, tuple):
             assert len(t) == 2
             t, t_inv = t
-            projection = self._inverse_projection(t_inv.output_domain)
-            if projection is not None:
-                from dicer.transform._base import ConfigurableSeriesTransformation
-
-                t_inv.inverse = t
-                t_inv = ConfigurableSeriesTransformation(
-                    t_inv.input_domain,
-                    [t_inv, projection],
-                )
             t = t.with_inverse(t_inv)
         if input_domain.is_nullable:
             from dicer.transform.missing import lift_transformation
@@ -309,7 +270,7 @@ def register_transform(domain_cls):
             )
     def decorator(descriptor_cls):
         def transform(self):
-            return _transformations_for(Tracker(self))
+            return self._Transformations(Tracker(self))
         domain_cls._Transformations = descriptor_cls
         domain_cls.transform = property(transform)
         return descriptor_cls
@@ -320,7 +281,7 @@ def register_transform(domain_cls):
 def register_assume(domain_cls):
     def decorator(descriptor_cls):
         def assume(self):
-            return _assumptions_for(self)
+            return self._Assumptions(self)
         domain_cls._Assumptions = descriptor_cls
         domain_cls.assume = property(assume)
         return descriptor_cls
@@ -345,7 +306,7 @@ def register_infer(domain_cls):
         )
     def decorator(descriptor_cls):
         def infer(self):
-            return _inferences_for(Tracker(self))
+            return self._Inferences(Tracker(self))
         domain_cls._Inferences = descriptor_cls
         domain_cls.infer = property(infer)
         return descriptor_cls
@@ -374,6 +335,13 @@ class Tracker:
     @property
     def transformations(self): # to be implemented by subclass
         raise NotImplementedError
+
+    def mark(self, name):
+        """Mark the current pipeline boundary for later retrieval."""
+        check_mark_name(self._tracked_transformations, name)
+        tracker = self.copy()
+        tracker._tracked_transformations.append(PipelineMark(name))
+        return tracker
     
     def unpack(self, name=None):
         if name:
@@ -387,15 +355,15 @@ class Tracker:
     
     @property
     def assume(self):
-        return _assumptions_for(self)
+        return self._tracked_domain._Assumptions(self)
     
     @property
     def transform(self):
-        return _transformations_for(self)
+        return self._tracked_domain._Transformations(self)
 
     @property
     def infer(self):
-        return _inferences_for(self)
+        return self._tracked_domain._Inferences(self)
     
     def _with_domain(self, domain):
         self = self.copy()
@@ -452,16 +420,37 @@ class ColumnTracker(Tracker):
         steps = []
         restricted = domain
         for transformation in reversed(self._tracked_transformations):
+            if isinstance(transformation, PipelineMark):
+                steps.append(transformation)
+                continue
             step = transformation.restrict_output_domain(restricted)
             steps.append(step)
             restricted = step.input_domain
+        steps.reverse()
+        current = restricted
+        for index, transformation in enumerate(steps):
+            if isinstance(transformation, PipelineMark):
+                continue
+            if transformation.input_domain != current:
+                transformation = transformation.restrict_input_domain(current)
+                steps[index] = transformation
+            current = transformation.output_domain
+        if self._tracked_data is not None:
+            current.validate(self._tracked_data)
         tracker = self.copy()
-        tracker._tracked_domain = domain
-        tracker._tracked_transformations = list(reversed(steps))
+        tracker._tracked_domain = current
+        tracker._tracked_transformations = steps
         return tracker
 
     @property
     def transformations(self):
+        if any(isinstance(step, PipelineMark) for step in self._tracked_transformations):
+            from dicer.transform._base import SeriesTransformation
+
+            first = next((step for step in self._tracked_transformations
+                          if not isinstance(step, PipelineMark)), None)
+            domain = self._tracked_domain if first is None else first.input_domain
+            return SeriesTransformation(domain, list(self._tracked_transformations))
         return _merge_transformations(self._tracked_transformations)
     
     def _apply_transform(self, t):
@@ -535,8 +524,15 @@ class FrameTracker(Tracker):
         self._consumed = True
         return next_tracker
 
+    def mark(self, name):
+        self._ensure_active()
+        check_mark_name(self._tracked_transformations, name)
+        tracker = self._advance()
+        tracker._tracked_transformations.append(PipelineMark(name))
+        return tracker
+
     def _with_domain(self, domain):
-        if not self._tracked_transformations:
+        if not any(not isinstance(step, PipelineMark) for step in self._tracked_transformations):
             next_tracker = self._advance(domain)
             next_tracker._tracked_input_domain = domain
             return next_tracker
@@ -549,6 +545,8 @@ class FrameTracker(Tracker):
         # Walk field versions backward; a derived field leaves its source alive.
         for index in range(len(operations) - 1, -1, -1):
             operation = operations[index]
+            if isinstance(operation, PipelineMark):
+                continue
             output = pending.pop(operation.target, None)
             if output is None:
                 continue
@@ -569,6 +567,8 @@ class FrameTracker(Tracker):
         current = input_domain
         # Reconcile all consumers, including siblings of a restricted field.
         for index, operation in enumerate(operations):
+            if isinstance(operation, PipelineMark):
+                continue
             transformation = operation.transformation
             if transformation.input_domain != current[operation.source]:
                 transformation = transformation.restrict_input_domain(current[operation.source])
@@ -1028,7 +1028,7 @@ class FrameInferences(FrameDescriptor):
                     data=data,
                     random_state=deepcopy(self._tracker._tracked_prng),
                 )
-                infer_method = getattr(_inferences_for(col_tracker), name, None)
+                infer_method = getattr(col_tracker.infer, name, None)
                 if infer_method is None:
                     raise AttributeError(f'{col} has no {name} infer method.')
                 result = infer_method(*args, **kwargs, **observations)
@@ -1081,7 +1081,7 @@ class FrameTransformations(FrameDescriptor):
             operations = []
             current_domain = self.domain
             for col_name, col in matching:
-                transform_method = getattr(_transformations_for(col), name, None)
+                transform_method = getattr(col._Transformations(col), name, None)
                 if transform_method is None:
                     raise AttributeError(f'{col} has no {name} transform method.')
                 transformation = transform_method(*args, **kwargs)

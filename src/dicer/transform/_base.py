@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import ClassVar
 
 import numpy as np
 
 from dicer import domain
+from dicer._markers import PipelineMark, check_mark_name
 from dicer.stats import Distribution, Delta
 
 
@@ -15,7 +17,6 @@ class Transformation:
     inverse: Transformation | None = field(default=None, init=False, repr=False)
     is_deterministic: ClassVar[bool]
     is_lossy: ClassVar[bool]
-
     def __call__(self, x, random_state=None):
         return self.apply(x, random_state=random_state)
 
@@ -25,6 +26,10 @@ class Transformation:
     def validate(self, x) -> None:
         """Validate values against this transformation's input domain."""
         self.input_domain.validate(x)
+
+    def from_mark(self, name):
+        """Return the fitted transformation after a named boundary."""
+        raise KeyError(f'Unknown pipeline mark {name!r}.')
 
     def restrict_output_domain(self, output_domain):
         """Return a rebuilt transformation with a narrower output domain."""
@@ -52,7 +57,7 @@ class Transformation:
             raise NotImplementedError(
                 'Distributions over grouped columns are not implemented.'
             )
-        return Delta(output_domain, y)
+        return Delta._unchecked(output_domain, y)
 
     def pushforward_distribution(self, distribution: Distribution) -> Distribution:
         raise NotImplementedError(
@@ -62,15 +67,10 @@ class Transformation:
     def pullback_distribution(
         self,
         distribution: Distribution,
-        **options,
     ) -> Distribution:
         raise NotImplementedError(
             f'{type(self).__name__} does not implement distribution pullback.'
         )
-
-    def resolve(self, **options) -> Transformation:
-        """Resolve configuration options to a concrete transformation."""
-        return self
 
     def with_inverse(self, inverse: Transformation):
         self.inverse = inverse
@@ -105,7 +105,7 @@ class IdentityTransformation(Transformation):
     def pushforward_distribution(self, distribution):
         return distribution
 
-    def pullback_distribution(self, distribution, **options):
+    def pullback_distribution(self, distribution):
         return distribution
 
 
@@ -148,7 +148,6 @@ class PushforwardMixin:
     def pullback_distribution(
         self,
         distribution: Distribution,
-        **options,
     ) -> Distribution:
         """Pulls-back through the transformation a distribution over the output domain.
 
@@ -166,8 +165,7 @@ class PushforwardMixin:
             raise NotImplementedError(
                 "pullback_distribution requires an inverse transformation."
             )
-        inverse = self.inverse.resolve(**options)
-        return inverse.pushforward_distribution(distribution)
+        return self.inverse.pushforward_distribution(distribution)
 
 
 class PullbackMixin:
@@ -194,7 +192,6 @@ class PullbackMixin:
     def pullback_distribution(
         self,
         distribution: Distribution,
-        **options,
     ) -> Distribution:
         """Pulls-back through the transformation a distribution over the output domain.
 
@@ -213,53 +210,120 @@ class PullbackMixin:
 
 @dataclass
 class SeriesTransformation(Transformation):
-    transformations: list[Transformation]
+    transformations: list[Transformation | PipelineMark]
+
+    def __post_init__(self):
+        seen = []
+        for step in self.transformations:
+            if isinstance(step, PipelineMark):
+                check_mark_name(seen, step.name)
+                seen.append(step)
+
+    def from_mark(self, name):
+        current = self.input_domain
+        for index, step in enumerate(self.transformations):
+            if isinstance(step, PipelineMark):
+                if step.name == name:
+                    remaining = self.transformations[index + 1:]
+                    if not remaining:
+                        return IdentityTransformation(current)
+                    return SeriesTransformation(current, list(remaining))
+            else:
+                current = step.output_domain
+        raise KeyError(f'Unknown pipeline mark {name!r}.')
+
+    @cached_property
+    def inverse(self):
+        steps = [step.inverse for step in reversed(self.transformations)
+                 if not isinstance(step, PipelineMark)]
+        if not steps:
+            return IdentityTransformation(self.input_domain).inverse
+        if any(step is None for step in steps):
+            return None
+        inverse = SeriesTransformation(self.output_domain, steps)
+        inverse.inverse = self
+        return inverse
 
     def restrict_output_domain(self, output_domain):
         steps = []
         for transformation in reversed(self.transformations):
+            if isinstance(transformation, PipelineMark):
+                steps.append(transformation)
+                continue
             step = transformation.restrict_output_domain(output_domain)
             steps.append(step)
             output_domain = step.input_domain
         steps.reverse()
-        return SeriesTransformation(steps[0].input_domain, steps)
+        input_domain = output_domain
+        for index, transformation in enumerate(steps):
+            if isinstance(transformation, PipelineMark):
+                continue
+            if transformation.input_domain != output_domain:
+                transformation = transformation.restrict_input_domain(output_domain)
+                steps[index] = transformation
+            output_domain = transformation.output_domain
+        return SeriesTransformation(input_domain, steps)
 
     def restrict_input_domain(self, input_domain):
         steps = []
+        original_input = input_domain
         for transformation in self.transformations:
+            if isinstance(transformation, PipelineMark):
+                steps.append(transformation)
+                continue
             step = transformation.restrict_input_domain(input_domain)
             steps.append(step)
             input_domain = step.output_domain
-        return SeriesTransformation(steps[0].input_domain, steps)
+        return SeriesTransformation(original_input, steps)
 
     @property
     def is_deterministic(self):
-        return all(t.is_deterministic for t in self.transformations)
+        return all(t.is_deterministic for t in self.transformations if not isinstance(t, PipelineMark))
 
     @property
     def is_lossy(self):
-        return any(t.is_lossy for t in self.transformations)
+        return any(t.is_lossy for t in self.transformations if not isinstance(t, PipelineMark))
+
+    def conditional(self, x):
+        steps = [step for step in self.transformations
+                 if not isinstance(step, PipelineMark)]
+        if not steps:
+            return IdentityTransformation(self.input_domain).conditional(x)
+        first, *rest = steps
+        # TODO: Optimize for deterministic steps
+        distribution = first.conditional(x)
+        for step in rest:
+            distribution = step.pushforward_distribution(distribution)
+        return distribution
 
     def apply(self, x, random_state=None):
         prng = np.random.default_rng(random_state)
         for t in self.transformations:
-            x = t.apply(x, random_state=prng)
+            if not isinstance(t, PipelineMark):
+                x = t.apply(x, random_state=prng)
 
         return x
 
     def pushforward_distribution(self, distribution):
         for t in self.transformations:
-            distribution = t.pushforward_distribution(distribution)
+            if not isinstance(t, PipelineMark):
+                distribution = t.pushforward_distribution(distribution)
         return distribution
 
-    def pullback_distribution(self, distribution, **options):
+    def pullback_distribution(self, distribution):
+        if self.inverse is not None:
+            return self.inverse.pushforward_distribution(distribution)
         for t in reversed(self.transformations):
-            distribution = t.pullback_distribution(distribution, **options)
+            if not isinstance(t, PipelineMark):
+                distribution = t.pullback_distribution(distribution)
         return distribution
 
     @property
     def output_domain(self):
-        return self.transformations[-1].output_domain
+        for step in reversed(self.transformations):
+            if not isinstance(step, PipelineMark):
+                return step.output_domain
+        return self.input_domain
 
     def __mul__(self, other):
         assert other.output_domain == self.input_domain
@@ -274,116 +338,3 @@ class SeriesTransformation(Transformation):
         assert self.output_domain == other.input_domain
         transformations = [*self.transformations, other]
         return SeriesTransformation(self.input_domain, transformations)
-
-
-@dataclass(frozen=True)
-class OptionalTransformationStep:
-    """A series step selected by one named configuration option."""
-
-    transformation: Transformation
-    option: str
-    default: bool
-
-
-@dataclass
-class ConfigurableSeriesTransformation(Transformation):
-    """A series that resolves optional steps before it is evaluated.
-
-    The default resolution behaves like an ordinary transformation and owns a
-    single output domain. Alternative resolutions may have different output
-    domains, which are available through :meth:`output_domain_for`.
-    """
-
-    transformations: list[Transformation | OptionalTransformationStep]
-
-    def __post_init__(self):
-        self.resolve()
-
-    def _resolved_options(self, options):
-        defaults = {}
-        for step in self.transformations:
-            if not isinstance(step, OptionalTransformationStep):
-                continue
-            if (
-                step.option in defaults
-                and defaults[step.option] != step.default
-            ):
-                raise ValueError(
-                    f'Optional steps disagree on the default for '
-                    f'{step.option!r}.'
-                )
-            defaults[step.option] = step.default
-
-        allowed = set(defaults)
-
-        unknown = set(options) - allowed
-        if unknown:
-            names = ', '.join(sorted(unknown))
-            raise TypeError(f'Unknown transformation option(s): {names}.')
-
-        resolved = {**defaults, **options}
-        for name in allowed:
-            value = resolved[name]
-            if not isinstance(value, (bool, np.bool_)):
-                raise TypeError(
-                    f'{name} must be a boolean; got {value!r}.'
-                )
-            resolved[name] = bool(value)
-        return resolved
-
-    def resolve(self, **options):
-        options = self._resolved_options(options)
-        transformations = []
-        for step in self.transformations:
-            if isinstance(step, OptionalTransformationStep):
-                if not options[step.option]:
-                    continue
-                step = step.transformation
-            transformations.append(step)
-
-        if not transformations:
-            return IdentityTransformation(self.input_domain)
-
-        current_domain = self.input_domain
-        for transformation in transformations:
-            if transformation.input_domain != current_domain:
-                raise ValueError(
-                    'Configured transformation domains do not compose: '
-                    f'{current_domain!r} != '
-                    f'{transformation.input_domain!r}.'
-                )
-            current_domain = transformation.output_domain
-
-        if len(transformations) == 1:
-            return transformations[0]
-        return SeriesTransformation(self.input_domain, transformations)
-
-    def __call__(self, x, random_state=None, **options):
-        return self.apply(x, random_state=random_state, **options)
-
-    def apply(self, x, random_state=None, **options):
-        return self.resolve(**options).apply(x, random_state=random_state)
-
-    def pushforward_distribution(self, distribution, **options):
-        return self.resolve(**options).pushforward_distribution(distribution)
-
-    def pullback_distribution(self, distribution, **options):
-        return self.resolve(**options).pullback_distribution(
-            distribution,
-            **options,
-        )
-
-    def output_domain_for(self, **options):
-        return self.resolve(**options).output_domain
-
-    @property
-    def output_domain(self):
-        return self.output_domain_for()
-
-    @property
-    def is_deterministic(self):
-        return self.resolve().is_deterministic
-
-    @property
-    def is_lossy(self):
-        return self.resolve().is_lossy

@@ -10,9 +10,12 @@ from scipy.stats import randint
 from dicer import domain
 from dicer.stats import (
     Distribution,
+    Delta,
+    DiscreteMomentsMixin,
     DiscreteOrderedDistribution,
     FiniteOrderedSupportDistribution,
     NoDensityMixin,
+    _grid_expect,
     as_distribution,
 )
 from dicer.tracking import ColumnTransformations, T, register_transform
@@ -30,6 +33,7 @@ class IntegerAffine(InvertibleTransformation):
 
     a: int
     b: int
+
     is_deterministic: ClassVar[bool] = True
     is_lossy: ClassVar[bool] = False
 
@@ -161,19 +165,62 @@ class IntegerDigitize(Transformation):
             probabilities,
         )
 
-    def pullback_distribution(self, distribution, **options):
+    def pullback_distribution(self, distribution):
         return self.inverse.pushforward_distribution(distribution)
 
 
+class FiberInverseDigitize(Transformation):
+    """Sample from the fitted distribution for each supplied bin code."""
+
+    is_deterministic: ClassVar[bool] = False
+    is_lossy: ClassVar[bool] = False
+
+    def _empty_fiber_error(self, code):
+        return ValueError(f'Bin {code} contains no lattice points.')
+
+    def _fiber_distribution(self, code):
+        if not np.isfinite(code) or code % 1 != 0 or not 0 <= code < len(self._fibers):
+            raise ValueError(f'Bin code {code} is outside the fitted range.')
+        fiber = self._fibers[int(code)]
+        if fiber is None:
+            raise self._empty_fiber_error(code)
+        return fiber
+
+    def apply(self, x, random_state=None):
+        prng = np.random.default_rng(random_state)
+        x = np.asarray(x)
+        y = np.empty(x.shape, dtype=self._sample_dtype)
+        for code in np.unique(x):
+            mask = x == code
+            y[mask] = self.conditional(code).rvs(
+                size=np.count_nonzero(mask), random_state=prng,
+            )
+        return y
+
+    def conditional(self, x):
+        x = np.asarray(x)
+        if x.ndim == 0:
+            return self._fiber_distribution(x)
+        for code in np.unique(x):
+            self._fiber_distribution(code)
+        return DiscreteDigitizeReconstruction(Delta._unchecked(self.input_domain, x), self)
+
+    def pushforward_distribution(self, distribution):
+        distribution = as_distribution(distribution)
+        for code, fiber in enumerate(self._fibers):
+            if fiber is None and np.any(distribution.pmf(code) > 0):
+                raise self._empty_fiber_error(code)
+        return DiscreteDigitizeReconstruction(distribution, self)
+
+
 @dataclass
-class DiscreteInverseDigitize(Transformation):
+class DiscreteInverseDigitize(FiberInverseDigitize):
     """Sample an integer from the fiber of an ordered bin code."""
 
     bins: np.ndarray
     piece_bins: np.ndarray
     piece_distributions: list[Distribution | None]
-    is_deterministic: ClassVar[bool] = False
-    is_lossy: ClassVar[bool] = False
+    _sample_dtype = np.int64
 
     def __post_init__(self):
         self.bins = np.asarray(self.bins)
@@ -226,6 +273,13 @@ class DiscreteInverseDigitize(Transformation):
     def upper(self):
         return self.bins[1:] - 1
 
+    def codes_for_values(self, values):
+        return np.searchsorted(self.bins[1:-1], values, side='right')
+
+    def neighboring_values(self, values):
+        return (np.maximum(values - 1, self.output_domain.lb),
+                np.minimum(values + 1, self.output_domain.ub))
+
     @staticmethod
     def _integer_distribution(distribution):
         distribution = as_distribution(distribution)
@@ -256,29 +310,9 @@ class DiscreteInverseDigitize(Transformation):
     def output_domain(self):
         return domain.IntegerColumn(self.bins[0], self.bins[-1] - 1)
 
-    def _fiber_distribution(self, code):
-        return self._fibers[code]
-
-    def apply(self, x, random_state=None):
-        prng = np.random.default_rng(random_state)
-        x = np.asarray(x)
-        y = np.empty(x.shape, dtype=np.int64)
-        for code in range(self.input_domain.cardinality):
-            mask = x == code
-            count = np.count_nonzero(mask)
-            if count:
-                y[mask] = self._fiber_distribution(code).rvs(
-                    size=count,
-                    random_state=prng,
-                )
-        return y
-
-    def conditional(self, x):
-        return self._fiber_distribution(int(x))
-
     def pushforward_distribution(self, distribution):
         if not self.output_domain.finite:
-            return DiscreteDigitizeReconstruction(distribution, self)
+            return super().pushforward_distribution(distribution)
 
         distribution = as_distribution(distribution)
         values = self.output_domain.values
@@ -295,7 +329,7 @@ class DiscreteInverseDigitize(Transformation):
         )
 
 
-class ConditionalIntegerDistribution(DiscreteOrderedDistribution):
+class ConditionalIntegerDistribution(DiscreteMomentsMixin, DiscreteOrderedDistribution):
     """A base distribution conditioned on an unbounded integer fiber."""
 
     def __init__(self, base, lower, upper):
@@ -338,30 +372,67 @@ class ConditionalIntegerDistribution(DiscreteOrderedDistribution):
         q = np.maximum(q, np.nextafter(0.0, 1.0))
         return self.ppf(q).astype(np.int64)
 
+    def expect(self, func=None):
+        return _grid_expect(self, self.domain.lb, self.domain.ub,
+                            np.asarray, np.asarray, func)
 
-class DiscreteDigitizeReconstruction(NoDensityMixin, PushedForwardDistribution):
-    """Mixture of conditional integer fibers for an unbounded source domain."""
+
+class DiscreteDigitizeReconstruction(DiscreteMomentsMixin, NoDensityMixin, PushedForwardDistribution):
+    """A mixture over disjoint, ordered bin distributions without a grid-sized table."""
+
+    def _evaluate(self, method, codes, values):
+        codes, values = np.broadcast_arrays(codes, values)
+        result = np.zeros(values.shape, dtype=float)
+        for code in np.unique(codes):
+            fiber = self.transformation._fibers[code]
+            if fiber is not None:
+                rows = codes == code
+                result[rows] = getattr(fiber, method)(values[rows])
+        return result
 
     def pmf(self, x):
-        return sum(self.dist.pmf(code) * fiber.pmf(x)
-                   for code, fiber in enumerate(self.transformation._fibers))
+        codes = self.transformation.codes_for_values(x)
+        return self.dist.pmf(codes) * self._evaluate('pmf', codes, x)
 
     def cdf(self, x):
-        return sum(self.dist.pmf(code) * fiber.cdf(x)
-                   for code, fiber in enumerate(self.transformation._fibers))
+        codes = self.transformation.codes_for_values(x)
+        below = self.dist.cdf(codes - 1)
+        return below + self.dist.pmf(codes) * self._evaluate('cdf', codes, x)
 
     def ppf(self, q):
-        q = np.asarray(q)
-        codes = self.dist.ppf(q)
-        result = np.zeros(np.broadcast_shapes(q.shape, self.shape))
-        # Analytical conditional probabilities retain rounding ambiguity at
-        # exact jumps. Finite reconstruction uses a single probability table.
+        q = np.asarray(q, dtype=float)
+        valid = (q >= 0) & (q <= 1)
+        q_eval = np.maximum(np.where(valid, q, 0.5), np.nextafter(0., 1.))
+        codes = np.asarray(self.dist.ppf(q_eval), dtype=np.intp)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            local_q = (q - self.dist.cdf(codes - 1)) / self.dist.pmf(codes)
+        local_q = np.where(q == 1, 1., np.clip(local_q, 0., 1.))
+        result = self._evaluate('ppf', codes, local_q)
+        previous, following = self.transformation.neighboring_values(result)
+        result = np.where((q > 0) & (self.cdf(previous) >= q), previous, result)
+        result = np.where(self.cdf(result) < q, following, result)
+        return np.where(valid, result, np.nan)
+
+    def expect(self, func=None):
+        result = np.zeros(self.shape, dtype=float)
         for code, fiber in enumerate(self.transformation._fibers):
-            mass = self.dist.pmf(code)
-            with np.errstate(divide='ignore', invalid='ignore'):
-                local_q = (q - self.dist.cdf(code - 1)) / mass
-            result = np.where(codes == code, fiber.ppf(np.clip(local_q, 0, 1)), result)
-        return np.where((q < 0) | (q > 1), np.nan, result)
+            weight = np.asarray(self.dist.pmf(code))
+            if fiber is not None and np.any(weight > 0):
+                result += np.multiply(weight, fiber.expect(func),
+                                      out=np.zeros_like(weight, dtype=float), where=weight > 0)
+        return result
+
+    def var(self):
+        mean = self.mean()
+        result = np.zeros(self.shape, dtype=float)
+        for code, fiber in enumerate(self.transformation._fibers):
+            weight = np.asarray(self.dist.pmf(code))
+            if fiber is not None and np.any(weight > 0):
+                fiber_mean = fiber.expect()
+                fiber_var = fiber.expect(lambda x: (x - fiber_mean) ** 2)
+                result += np.multiply(weight, fiber_var + (fiber_mean - mean) ** 2,
+                                      out=np.zeros_like(result), where=weight > 0)
+        return result
 
 
 @register_transform(domain.IntegerColumn)
@@ -415,10 +486,9 @@ class IntegerTransformations(ColumnTransformations):
 
     @T
     def digitize(
-        input_domain, cuts, left_tail=None, right_tail=None,
-        num_left_tail_bins=1, num_right_tail_bins=1,
-        *, middle_distribution=None, piece_bins=None, piece_distributions=None,
+        input_domain, cuts, piece_bins=None, piece_distributions=None,
     ):
+        """Use explicit pieces, a bounded uniform inverse, or forward only."""
         cuts = np.asarray(cuts)
         if cuts.ndim != 1:
             raise ValueError('Integer digitization cuts must be one-dimensional.')
@@ -438,22 +508,11 @@ class IntegerTransformations(ColumnTransformations):
         forward = IntegerDigitize(input_domain, bins)
         num_bins = bins.size - 1
         if piece_bins is None and piece_distributions is None:
-            left = num_left_tail_bins if left_tail is not None else 0
-            right = num_bins - num_right_tail_bins if right_tail is not None else num_bins
-            if not 0 <= left <= right <= num_bins:
-                raise ValueError('Tail pieces must not overlap or exceed the number of bins.')
-            piece_bins, piece_distributions = [0], []
-            for start, stop, base in (
-                (0, left, left_tail), (left, right, middle_distribution),
-                (right, num_bins, right_tail),
-            ):
-                if start < stop:
-                    piece_bins.append(stop)
-                    piece_distributions.append(base)
+            if not input_domain.is_bounded:
+                return forward
+            piece_bins, piece_distributions = [0, num_bins], [None]
         elif piece_bins is None or piece_distributions is None:
             raise ValueError('Supply both piece_bins and piece_distributions.')
-        elif left_tail is not None or right_tail is not None or middle_distribution is not None:
-            raise ValueError('Use either explicit pieces or tail/middle arguments.')
         inverse = DiscreteInverseDigitize(
             forward.output_domain,
             bins,

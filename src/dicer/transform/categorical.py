@@ -53,14 +53,13 @@ class FiniteRecode(Transformation):
         probabilities = _finite_probabilities(distribution, self.input_domain)
         return FiniteSupportDistribution(self.output_domain, probabilities)
 
-    def pullback_distribution(self, distribution, **options):
+    def pullback_distribution(self, distribution):
         self._require_distribution_support()
         if self.inverse is None:
             raise NotImplementedError(
                 'pullback_distribution requires an inverse transformation.'
             )
-        inverse = self.inverse.resolve(**options)
-        return inverse.pushforward_distribution(distribution)
+        return self.inverse.pushforward_distribution(distribution)
 
 
 @dataclass
@@ -116,7 +115,7 @@ class Permutation(Transformation):
             )
         return self.inverse.pullback_distribution(distribution)
 
-    def pullback_distribution(self, distribution, **options):
+    def pullback_distribution(self, distribution):
         probabilities = _finite_probabilities(distribution, self.output_domain)
         return FiniteSupportDistribution(
             self.input_domain,

@@ -53,18 +53,25 @@ class Distribution:
         self.domain = self.domain.observed
 
     # at minimum must implement ppf and pdf / pmf
+    is_discrete = False
+
     def pdf(self, x):
         raise NotImplementedError
     
     def pmf(self, x):
         raise NotImplementedError
 
-    # generic pdf + pmf
+    # Density with respect to Lebesgue measure away from atoms and counting
+    # measure at atoms.
     def pxf(self, x):
-        return self.pdf(x) + self.pmf(x)
+        mass = self.pmf(x)
+        return np.where(mass > 0.0, mass, self.pdf(x))
     
     def logpxf(self, x):
-        return np.logaddexp(self.logpdf(x), self.logpmf(x))
+        mass = self.pmf(x)
+        with np.errstate(divide='ignore'):
+            log_mass = np.log(mass)
+        return np.where(mass > 0.0, log_mass, self.logpdf(x))
     
     def nnlf(self, x):
         return -np.sum(self.logpxf(x))
@@ -141,6 +148,8 @@ class NoAtomsMixin:
     """ Adds pmf and pxf methods to a continuous distribution
     """
 
+    is_discrete = False
+
     def pmf(self, x):
         return np.zeros_like(x, dtype=np.float64)
     
@@ -157,6 +166,8 @@ class NoAtomsMixin:
 class NoDensityMixin:
     """ Adds pdf and pxf methods to a discrete distribution
     """
+
+    is_discrete = True
 
     def pdf(self, x):
         return np.zeros_like(x, dtype=np.float64)
@@ -188,6 +199,122 @@ class ContinuousDistribution(NoAtomsMixin, OrderedDistribution):
 
 class DiscreteOrderedDistribution(NoDensityMixin, OrderedDistribution):
     pass
+
+
+class DiscreteMomentsMixin:
+    """Moments derived from a discrete distribution's expectation."""
+
+    def mean(self):
+        return self.expect()
+
+    def var(self):
+        mean = self.mean()
+        return self.expect(lambda x: (x - mean) ** 2)
+
+    def moment(self, order):
+        if not isinstance(order, (int, np.integer)) or order < 0:
+            raise ValueError('Moment order must be a nonnegative integer.')
+        return self.expect(lambda x: x ** order)
+
+
+def _grid_expect(distribution, first, last, from_indices, to_indices, func=None):
+    """Sum a scalar grid law, in chunks for finite and adaptively for infinite grids."""
+    if func is None:
+        func = lambda x: x
+    if np.isfinite(first) and np.isfinite(last):
+        total = 0.0
+        for start in range(int(first), int(last) + 1, 65536):
+            indices = np.arange(start, min(start + 65536, int(last) + 1))
+            values = from_indices(indices)
+            total += np.sum(func(values) * distribution.pmf(values))
+        return total
+
+    from scipy.stats import rv_discrete
+
+    class GridIndices(rv_discrete):
+        def _pmf(self, indices):
+            return distribution.pmf(from_indices(indices))
+
+        def _cdf(self, indices):
+            return distribution.cdf(from_indices(indices))
+
+        def _ppf(self, q):
+            return to_indices(distribution.ppf(q))
+
+    grid = GridIndices(a=first, b=last)
+    return grid.expect(lambda indices: func(from_indices(indices)), maxcount=100000)
+
+
+class TruncatedContinuousDistribution(ContinuousDistribution):
+    """A scalar continuous law conditioned on a finite or infinite interval."""
+
+    def __init__(self, base, lower, upper):
+        self.base = as_distribution(base)
+        base_lower, base_upper = self.base.support()
+        lower, upper = max(lower, base_lower), min(upper, base_upper)
+        self.domain = d.FloatingPointColumn(lower, upper)
+        self._lower_cdf = self.base.cdf(lower)
+        self._upper_sf = self.base.sf(upper)
+        self._use_sf = self._lower_cdf > 0.5
+        self._mass = (
+            self.base.sf(lower) - self._upper_sf if self._use_sf
+            else self.base.cdf(upper) - self._lower_cdf
+        )
+        if self._mass <= 0:
+            raise ValueError('The reconstruction law has no mass in its interval.')
+
+    @property
+    def shape(self):
+        return ()
+
+    def pdf(self, x):
+        x = np.asarray(x)
+        density = np.where(
+            (x >= self.domain.lb) & (x <= self.domain.ub),
+            self.base.pdf(x) / self._mass, 0.0,
+        )
+        return np.where(np.isnan(x), np.nan, density)
+
+    def cdf(self, x):
+        x = np.clip(np.asarray(x), self.domain.lb, self.domain.ub)
+        mass = (
+            self.base.sf(self.domain.lb) - self.base.sf(x) if self._use_sf
+            else self.base.cdf(x) - self._lower_cdf
+        )
+        return np.clip(mass / self._mass, 0.0, 1.0)
+
+    def ppf(self, q):
+        q = np.asarray(q)
+        result = (
+            self.base.isf(self._upper_sf + (1 - q) * self._mass)
+            if self._use_sf
+            else self.base.ppf(self._lower_cdf + q * self._mass)
+        )
+        result = np.where(q == 0, self.domain.lb, result)
+        result = np.where(q == 1, self.domain.ub, result)
+        return np.where((q < 0) | (q > 1), np.nan, result)
+
+    def expect(self, func=None, lb=None, ub=None, conditional=False):
+        from scipy.integrate import quad
+
+        lower = self.domain.lb if lb is None else max(lb, self.domain.lb)
+        upper = self.domain.ub if ub is None else min(ub, self.domain.ub)
+        if func is None:
+            func = lambda x: x
+        value = quad(lambda x: func(x) * self.pdf(x), lower, upper)[0]
+        return value / (self.cdf(upper) - self.cdf(lower)) if conditional else value
+
+    def mean(self):
+        return self.expect()
+
+    def var(self):
+        mean = self.mean()
+        return self.expect(lambda x: (x - mean) ** 2)
+
+    def moment(self, order):
+        if not isinstance(order, (int, np.integer)) or order < 0:
+            raise ValueError('Moment order must be a nonnegative integer.')
+        return self.expect(lambda x: x ** order)
 
 
 class DiscreteGenPareto(DiscreteOrderedDistribution):
@@ -499,6 +626,12 @@ class FiniteSupportDistribution(NoDensityMixin):
     def pmf(self, x):
         idx = self.domain.index(x)
         return _take_over_last(self.probabilities, idx)
+
+    def expect(self, func=None):
+        values = self.domain.values
+        if func is None:
+            func = lambda x: x
+        return np.sum(self.probabilities * func(values), axis=-1)
     
     def rvs(self, size=None, random_state=None):
         """Draw random variates from the finite support distribution.
@@ -528,8 +661,12 @@ class FiniteSupportDistribution(NoDensityMixin):
         return self.probabilities.shape[:-1]
 
 
-class FiniteOrderedSupportDistribution(FiniteSupportDistribution, OrderedDistribution):
+class FiniteOrderedSupportDistribution(DiscreteMomentsMixin, FiniteSupportDistribution, OrderedDistribution):
     _Column = d.FiniteOrderedColumn
+
+    def var(self):
+        mean = self.mean()
+        return np.sum(self.probabilities * (self.domain.values - np.asarray(mean)[..., None]) ** 2, axis=-1)
 
     def cdf(self, x):
         idx = self.domain.index(x, last=True)
@@ -568,8 +705,19 @@ class Delta(NoDensityMixin, Distribution):
         self.value = np.asarray(self.value)
         self.domain.validate(self.value)
 
+    @classmethod
+    def _unchecked(cls, domain, value):
+        """Construct a conditional law for already accepted transformation input."""
+        result = cls.__new__(cls, domain)
+        result.domain = domain.observed
+        result.value = np.asarray(value)
+        return result
+
     def pmf(self, x):
-        return x == self.value
+        return np.asarray(x == self.value, dtype=float)
+
+    def expect(self, func=None):
+        return self.value if func is None else func(self.value)
     
     def rvs(self, size=None, random_state=None):
         if size is None:
@@ -581,9 +729,9 @@ class Delta(NoDensityMixin, Distribution):
         return self.value.shape
 
 
-class OrderedDelta(Delta, OrderedDistribution):
+class OrderedDelta(DiscreteMomentsMixin, Delta, OrderedDistribution):
     def cdf(self, x):
-        return x >= self.value
+        return np.asarray(x >= self.value, dtype=float)
     
     def ppf(self, q):
-        return np.broadcast_to(self.value, q.shape)
+        return np.broadcast_arrays(self.value, q)[0]

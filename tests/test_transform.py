@@ -2,8 +2,9 @@ import numpy as np
 import pytest
 from scipy.stats import norm, uniform
 
-from dicer.domain import FloatingPointColumn, FixedPointColumn, IntegerColumn
-from dicer.transform.continuous import AddNoise, Round
+from dicer.domain import FloatingPointColumn, FixedPointColumn, IntegerColumn, FiniteOrderedColumn
+from dicer.stats import Delta, FiniteOrderedSupportDistribution
+from dicer.transform.continuous import AddNoise, Digitize, FixedPointToFloating, Round
 
 
 def test_affine():
@@ -131,6 +132,65 @@ def test_digitize():
     np.testing.assert_array_equal(transform(x), expected)
 
 
+def test_digitize_assigns_duplicated_edges_to_zero_width_bins():
+    domain = FloatingPointColumn(0.0, 10.0)
+    edges = np.array([0.0, 0.0, 2.7, 5.0, 5.0, 9.0, 10.0])
+    transform = Digitize(domain, edges)
+
+    values = np.array([0.0, 1e-9, 2.6, 2.7, 4.9, 5.0, 5.1, 9.0, 10.0])
+    np.testing.assert_array_equal(
+        transform(values),
+        [0, 1, 1, 2, 2, 3, 4, 5, 5],
+    )
+
+    upper_atom = Digitize(
+        FloatingPointColumn(0.0, 7.0),
+        np.array([0.0, 3.0, 7.0, 7.0]),
+    )
+    assert upper_atom(7.0) == 2
+
+
+def test_digitize_rejects_an_edge_repeated_more_than_twice():
+    with pytest.raises(ValueError, match='at most twice'):
+        FloatingPointColumn(0.0, 1.0).transform.digitize(
+            np.array([0.0, 0.0, 0.5]),
+        )
+
+
+@pytest.mark.parametrize('digits', [1, 0, -1])
+def test_fixed_point_digitize_uses_grid_indices(digits):
+    h = 10. ** -digits
+    domain = FixedPointColumn(digits, 0., 10 * h)
+    cuts = np.array([2.1, 2.2, 2.3, 3., 3., 7.]) * h
+    _, transform = domain.transform.digitize(cuts).unpack()
+    np.testing.assert_array_equal(transform.bins, np.r_[0., cuts, 10 * h])
+    values = np.array([[-5., 0., 1., 2.], [3., 4., 7., 15.]]) * h
+    np.testing.assert_array_equal(transform(values), [[0, 0, 0, 0], [4, 5, 6, 6]])
+
+
+def test_digitize_rejects_delta_reconstruction_in_nonzero_width_bin():
+    domain = FloatingPointColumn(0., 1.)
+    with pytest.raises(ValueError, match='zero-width bin'):
+        domain.transform.digitize(
+            np.array([.3]), piece_bins=[0, 1, 2],
+            piece_distributions=[Delta(domain, .3), None],
+        )
+
+
+def test_fixed_point_digitize_pushforward_matches_recorded_values():
+    domain = FixedPointColumn(1)
+    transform = domain.transform.digitize(
+        np.array([.21, .22, .23, .3, .3, .7]),
+        piece_bins=[0, 7], piece_distributions=[norm()],
+    ).finish().transformation
+    values = np.sort(np.r_[np.arange(-2, 13) / 10, np.nextafter(.3, 1.)])
+    probabilities = np.arange(1, values.size + 1, dtype=float)
+    probabilities /= probabilities.sum()
+    source = FiniteOrderedSupportDistribution(FiniteOrderedColumn(values), probabilities)
+    expected = np.bincount(transform(values), weights=probabilities, minlength=7)
+    np.testing.assert_allclose(transform.pushforward_distribution(source).probabilities, expected)
+
+
 def test_round():
     domain = FloatingPointColumn(0.0, 10.0/3)
 
@@ -197,3 +257,101 @@ def test_zero_digit_round_preserves_float_representation_until_to_int():
     integers = to_int.apply(rounded)
     assert integers.dtype.kind == 'i'
     np.testing.assert_array_equal(integers, rounded)
+
+
+def test_fixed_point_digitize_reconstructs_uniformly_on_the_grid():
+    domain = FixedPointColumn(2, 0., 1.)
+    transform = domain.transform.digitize(np.array([.27])).finish().transformation
+    law = transform.inverse.conditional(0)
+    np.testing.assert_allclose(law.pmf([0., .26, .27]), [1/27, 1/27, 0.])
+    samples = law.rvs(size=5000, random_state=0)
+    assert np.all(domain.check_decimals(samples))
+    np.testing.assert_array_equal(transform(samples), 0)
+    floating = domain.transform.to_floating().transform.digitize([.27]).finish().transformation
+    assert floating.transformations[-1].inverse.conditional(0).pdf(.1) == pytest.approx(1 / .27)
+
+
+def test_fixed_point_digitize_preserves_off_grid_atom_edges():
+    domain = FixedPointColumn(1, 0., 1.)
+    transform = domain.transform.digitize(np.array([.34, .34])).finish().transformation
+    np.testing.assert_array_equal(transform([.3, .4]), [0, 2])
+    with pytest.raises(ValueError, match='contains no lattice points'):
+        transform.inverse.conditional(1)
+    floating = domain.transform.to_floating().transform.digitize([.34, .34]).finish().transformation
+    assert floating.transformations[-1].inverse.conditional(1).pmf(.34) == 1.
+
+
+def test_fixed_point_digitize_fitted_tails_reconstruct_within_bin():
+    domain = FixedPointColumn(1, -2, 2)
+    transform = domain.transform.digitize(
+        [-.22, .45], piece_bins=[0, 3], piece_distributions=[norm()],
+    ).finish().transformation
+    law = transform.inverse.conditional(1)
+    grid = np.arange(-2, 5) / 10
+    mass = norm.cdf(grid + .05) - norm.cdf(grid - .05)
+    np.testing.assert_allclose(law.pmf(grid), mass / mass.sum())
+    assert law.support() == (-2, 2)
+    samples = law.rvs(size=5000, random_state=5)
+    np.testing.assert_array_equal(transform(samples), 1)
+    for value, probability in zip(grid, law.pmf(grid)):
+        assert np.mean(samples == value) == pytest.approx(probability, abs=.02)
+
+
+def test_fixed_point_digitize_empty_atom_bin_is_only_an_error_when_used():
+    domain = FixedPointColumn(1, 0, 1)
+    transform = domain.transform.digitize([.34, .34]).finish().transformation
+    source = FiniteOrderedSupportDistribution(transform.output_domain, [1., 0., 0.])
+    assert transform.pullback_distribution(source).pmf(.3) > 0.
+    with pytest.raises(ValueError, match='contains no lattice points'):
+        transform.inverse.conditional(1)
+
+
+def test_fixed_point_digitize_defers_empty_fitted_mass_until_bin_is_used():
+    domain = FixedPointColumn(1, 0, 1)
+    transform = domain.transform.digitize(
+        [.5], piece_bins=[0, 2], piece_distributions=[uniform(0, .2)],
+    ).finish().transformation
+    source = FiniteOrderedSupportDistribution(transform.output_domain, [1., 0.])
+    law = transform.pullback_distribution(source)
+    assert law.pmf(.1) > 0.
+    np.testing.assert_array_equal(transform(law.rvs(size=200, random_state=0)), 0)
+    with pytest.raises(ValueError, match='fitted distribution has no mass'):
+        transform.inverse.conditional(1)
+    with pytest.raises(ValueError, match='fitted distribution has no mass'):
+        transform.pullback_distribution(
+            FiniteOrderedSupportDistribution(transform.output_domain, [0., 1.]),
+        )
+
+
+def test_fixed_point_digitize_fitted_cells_respect_source_bounds():
+    domain = FixedPointColumn(1, 0, 1)
+    transform = domain.transform.digitize(
+        [.5], piece_bins=[0, 2], piece_distributions=[uniform(-.5, 2.)],
+    ).finish().transformation
+    law = transform.inverse.conditional(0)
+    np.testing.assert_allclose(law.pmf([0., .1, .2, .3, .4]), [1/9, 2/9, 2/9, 2/9, 2/9])
+    assert law.support() == (0, 1)
+    samples = law.rvs(size=1000, random_state=3)
+    assert samples.min() >= 0 and samples.max() <= 1
+    np.testing.assert_array_equal(transform(samples), 0)
+
+
+def test_fixed_point_digitize_does_not_construct_a_continuous_inverse(monkeypatch):
+    import dicer.transform.continuous as continuous
+
+    def fail(*args, **kwargs):
+        pytest.fail('Fixed-point digitization should build its own inverse.')
+
+    monkeypatch.setattr(continuous, 'ContinuousInverseDigitize', fail)
+    domain = FixedPointColumn(1, 0, 1)
+    transform = domain.transform.digitize(
+        [.5], piece_bins=[0, 2], piece_distributions=[norm()],
+    ).finish().transformation
+    samples = transform.inverse(np.array([0, 1]), random_state=4)
+    np.testing.assert_array_equal(transform(samples), [0, 1])
+
+
+@pytest.mark.parametrize('domain', [FloatingPointColumn(0, 1), FixedPointColumn(1, 0, 1)])
+def test_digitize_piece_partition_is_validated_for_both_representations(domain):
+    with pytest.raises(ValueError, match='piece_bins must partition'):
+        domain.transform.digitize([.5], piece_bins=[0, 1], piece_distributions=[None])
