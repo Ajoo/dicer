@@ -242,6 +242,22 @@ def test_distribution_base_methods_using_delta():
     assert delta.logsf(-1.0) == 0.0
 
 
+def test_batched_delta_and_finite_ordered_statistics():
+    delta = Delta(d.FloatingPointColumn(0, 2), [0.5, 1.5])
+    np.testing.assert_allclose(delta.mean(), [.5, 1.5])
+    np.testing.assert_allclose(delta.var(), [0., 0.])
+    np.testing.assert_allclose(delta.moment(2), [.25, 2.25])
+    np.testing.assert_allclose(delta.expect(lambda x: x ** 3), [.125, 3.375])
+
+    finite = FiniteOrderedSupportDistribution(
+        d.FiniteOrderedColumn([0, 1, 2]), [[.5, .5, 0], [0, .25, .75]],
+    )
+    np.testing.assert_allclose(finite.mean(), [.5, 1.75])
+    np.testing.assert_allclose(finite.var(), [.25, .1875])
+    np.testing.assert_allclose(finite.moment(2), [.5, 3.25])
+    np.testing.assert_allclose(finite.expect(lambda x: x ** 3), [.5, 6.25])
+
+
 def test_no_atoms_and_no_density_mixins_via_wrappers():
     continuous = as_distribution(norm())
     discrete = as_distribution(poisson(2.0))

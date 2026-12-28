@@ -32,6 +32,16 @@ def test_unbounded_integer_digitizer_statistics():
         np.testing.assert_allclose(law.var(), np.sum((grid - mean) ** 2 * probabilities), atol=1e-9)
 
 
+def test_bounded_integer_digitizer_pullback_statistics():
+    transform = d.IntegerColumn(0, 4).transform.digitize([2]).finish().transformation
+    code_law = FiniteOrderedSupportDistribution(transform.output_domain, [.4, .6])
+    law = transform.pullback_distribution(code_law)
+    assert law.mean() == pytest.approx(2)
+    assert law.var() == pytest.approx(2)
+    assert law.moment(2) == pytest.approx(6)
+    assert law.expect(lambda x: x ** 3) == pytest.approx(20)
+
+
 @pytest.mark.parametrize(
     ('input_domain', 'a', 'b', 'output_domain', 'values', 'expected'),
     [

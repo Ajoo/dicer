@@ -661,8 +661,12 @@ class FiniteSupportDistribution(NoDensityMixin):
         return self.probabilities.shape[:-1]
 
 
-class FiniteOrderedSupportDistribution(FiniteSupportDistribution, OrderedDistribution):
+class FiniteOrderedSupportDistribution(DiscreteMomentsMixin, FiniteSupportDistribution, OrderedDistribution):
     _Column = d.FiniteOrderedColumn
+
+    def var(self):
+        mean = self.mean()
+        return np.sum(self.probabilities * (self.domain.values - np.asarray(mean)[..., None]) ** 2, axis=-1)
 
     def cdf(self, x):
         idx = self.domain.index(x, last=True)
@@ -711,6 +715,9 @@ class Delta(NoDensityMixin, Distribution):
 
     def pmf(self, x):
         return np.asarray(x == self.value, dtype=float)
+
+    def expect(self, func=None):
+        return self.value if func is None else func(self.value)
     
     def rvs(self, size=None, random_state=None):
         if size is None:
@@ -722,7 +729,7 @@ class Delta(NoDensityMixin, Distribution):
         return self.value.shape
 
 
-class OrderedDelta(Delta, OrderedDistribution):
+class OrderedDelta(DiscreteMomentsMixin, Delta, OrderedDistribution):
     def cdf(self, x):
         return np.asarray(x >= self.value, dtype=float)
     
