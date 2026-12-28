@@ -17,6 +17,13 @@ def fail_tail_work(*args):
     pytest.fail('This fit must not select or fit a tail.')
 
 
+def test_integer_quantile_discretize_accepts_numeric_object_data():
+    values = np.array([1, 2, 3, 4, 5, 6], dtype=object)
+    fit = IntegerColumn().infer.quantile_discretize(3, data=values).finish()
+    np.testing.assert_array_equal(fit.transformation.bins, [1, 3, 5, 7])
+    np.testing.assert_array_equal(fit.transformation(values), [0, 0, 1, 1, 2, 2])
+
+
 @pytest.mark.parametrize('domain', [FloatingPointColumn(), FixedPointColumn(1)])
 @pytest.mark.parametrize('num_bins', [3, 64])
 @pytest.mark.parametrize('values', [
