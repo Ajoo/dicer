@@ -3,7 +3,10 @@
 import numpy as np
 
 from dicer import domain as d
-from dicer.stats import DiscreteOrderedDistribution, TruncatedContinuousDistribution, as_distribution
+from dicer.stats import (
+    DiscreteMomentsMixin, DiscreteOrderedDistribution,
+    TruncatedContinuousDistribution, _grid_expect, as_distribution,
+)
 from dicer.transform.continuous import Digitize, DequantizeRound
 from dicer.transform.integer import FiberInverseDigitize
 
@@ -36,7 +39,7 @@ class FixedPointDigitize(Digitize):
         return self.apply(self._pushforward_bins[1:-1]) > np.arange(self._cut_indices.size)
 
 
-class UniformGrid(DiscreteOrderedDistribution):
+class UniformGrid(DiscreteMomentsMixin, DiscreteOrderedDistribution):
     """Uniform over the inclusive grid-index interval assigned to a bin."""
 
     def __init__(self, domain, first, last):
@@ -67,9 +70,32 @@ class UniformGrid(DiscreteOrderedDistribution):
         index = np.random.default_rng(random_state).integers(self.first, self.last, endpoint=True, size=size)
         return self.domain._from_indexes(index)
 
+    def mean(self):
+        return self.domain._from_indexes((self.first + self.last) / 2)
+
+    def var(self):
+        return (self.count ** 2 - 1) * self.domain.precision ** 2 / 12
+
+    def moment(self, order):
+        if not isinstance(order, (int, np.integer)) or order < 0:
+            raise ValueError('Moment order must be a nonnegative integer.')
+        if order == 0:
+            return 1.0
+        if order == 1:
+            return self.mean()
+        if order == 2:
+            return self.var() + self.mean() ** 2
+        return super().moment(order)
+
+    def expect(self, func=None):
+        if func is None:
+            return self.mean()
+        return _grid_expect(self, self.first, self.last, self.domain._from_indexes,
+                            self.domain._to_indices, func)
 
 
-class GridFiberDistribution(DiscreteOrderedDistribution):
+
+class GridFiberDistribution(DiscreteMomentsMixin, DiscreteOrderedDistribution):
     """Keep the source domain while scoring a fitted distribution on a bin."""
 
     def __init__(self, domain, distribution):
@@ -91,6 +117,11 @@ class GridFiberDistribution(DiscreteOrderedDistribution):
 
     def rvs(self, size=None, random_state=None):
         return self.distribution.rvs(size=size, random_state=random_state)
+
+    def expect(self, func=None):
+        grid = self.distribution.domain
+        first, last = grid._index_bounds
+        return _grid_expect(self, first, last, grid._from_indexes, grid._to_indices, func)
 
 def _fitted_grid_fiber(domain, first, last, base):
     if first == last or base is None:

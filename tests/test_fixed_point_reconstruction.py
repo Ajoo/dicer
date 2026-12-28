@@ -168,6 +168,47 @@ def test_digitize_quantiles_at_cdf_jumps():
     np.testing.assert_allclose(law.ppf(law.cdf(grid)), grid, atol=1e-14)
 
 
+@pytest.mark.parametrize('fitted', [False, True])
+def test_fixed_point_digitizer_statistics_match_grid_probabilities(fitted):
+    from scipy.stats import norm
+
+    domain = FixedPointColumn(1, 0, 1)
+    pieces = ({'piece_bins': [0, 2],
+               'piece_distributions': [as_distribution(norm(.4, .2))]}
+              if fitted else {})
+    t = domain.transform.digitize([.5], **pieces).finish().transformation
+    code_law = FiniteOrderedSupportDistribution(t.output_domain, [[.2, .8], [.8, .2]])
+    laws = [t.inverse.conditional(0), t.inverse.conditional([0, 1]),
+            t.pullback_distribution(code_law)]
+    grid = domain._from_indexes(np.arange(11))
+    for law in laws:
+        points = grid.reshape((-1,) + (1,) * law.ndim)
+        probabilities = law.pmf(points)
+        expected_mean = np.sum(points * probabilities, axis=0)
+        expected_second = np.sum(points ** 2 * probabilities, axis=0)
+        np.testing.assert_allclose(law.expect(), expected_mean)
+        np.testing.assert_allclose(law.expect(lambda x: x ** 3),
+                                   np.sum(points ** 3 * probabilities, axis=0))
+        np.testing.assert_allclose(law.mean(), expected_mean)
+        np.testing.assert_allclose(law.moment(2), expected_second)
+        np.testing.assert_allclose(law.var(), expected_second - expected_mean ** 2)
+
+
+def test_unbounded_fitted_fixed_point_digitizer_statistics():
+    from scipy.stats import norm
+
+    domain = FixedPointColumn(1)
+    t = domain.transform.digitize(
+        [0.], piece_bins=[0, 1, 2],
+        piece_distributions=[as_distribution(norm()), as_distribution(norm())],
+    ).finish().transformation
+    law = t.inverse.conditional(0)
+    grid = domain._from_indexes(np.arange(-100, 0))
+    probabilities = law.pmf(grid)
+    assert law.mean() == pytest.approx(np.sum(grid * probabilities), abs=1e-9)
+    assert law.moment(2) == pytest.approx(np.sum(grid ** 2 * probabilities), abs=1e-9)
+
+
 def test_fixed_point_distribution_queries_do_not_snap_to_the_grid():
     from dicer.domain import FloatingPointColumn
     from scipy.stats import randint
