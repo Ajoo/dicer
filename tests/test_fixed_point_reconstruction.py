@@ -168,6 +168,29 @@ def test_digitize_quantiles_at_cdf_jumps():
     np.testing.assert_allclose(law.ppf(law.cdf(grid)), grid, atol=1e-14)
 
 
+def test_uniform_grid_quantiles_at_and_around_cdf_jumps():
+    domain = FixedPointColumn(2, 0, 1)
+    t = domain.transform.digitize([.25]).finish().transformation
+    law = t.inverse.conditional(0)
+    grid = domain._from_indexes(np.arange(25))
+    jumps = law.cdf(grid)
+    np.testing.assert_array_equal(law.ppf(jumps), grid)
+    np.testing.assert_array_equal(law.ppf(np.nextafter(jumps, 0)), grid)
+    np.testing.assert_array_equal(law.ppf(np.nextafter(jumps[:-1], 1)), grid[1:])
+    assert np.isnan(law.ppf([-0.1, 1.1, np.nan])).all()
+
+
+def test_floating_digitizer_atom_conditional_statistics():
+    from dicer.domain import FloatingPointColumn
+
+    t = FloatingPointColumn(0, 1).transform.digitize([.5, .5]).finish().transformation
+    law = t.inverse.conditional(1)
+    assert law.mean() == .5
+    assert law.var() == 0
+    assert law.moment(2) == .25
+    assert law.expect(lambda x: x ** 3) == .125
+
+
 @pytest.mark.parametrize('fitted', [False, True])
 def test_fixed_point_digitizer_statistics_match_grid_probabilities(fitted):
     from scipy.stats import norm

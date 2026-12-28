@@ -64,6 +64,12 @@ class UniformGrid(DiscreteMomentsMixin, DiscreteOrderedDistribution):
     def ppf(self, q):
         q = np.asarray(q)
         index = self.first + np.clip(np.ceil(q * self.count) - 1, 0, self.count - 1)
+        # Multiplication can round across a jump; compare against the CDF
+        # itself so that a query at the jump stays on the lower point.
+        index = np.where((index > self.first) & ((index - self.first) / self.count >= q),
+                         index - 1, index)
+        index = np.where((index < self.last) & ((index - self.first + 1) / self.count < q),
+                         index + 1, index)
         return np.where((q >= 0) & (q <= 1), self.domain._from_indexes(index), np.nan)
 
     def rvs(self, size=None, random_state=None):
