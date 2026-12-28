@@ -201,7 +201,8 @@ class IntegerInferences(ColumnInferences):
                 domain = domain.assume.ge(vals.min()) if left else domain.assume.le(vals.max())
             names.append(name)
             probabilities.append(prob)
-        cuts = np.unique(np.ceil(np.quantile(vals, np.arange(1, num_bins) / num_bins)))
+        quantiles = np.asarray(np.quantile(vals, np.arange(1, num_bins) / num_bins), dtype=float)
+        cuts = np.unique(np.ceil(quantiles))
         cuts = cuts[(cuts > max(domain.lb, vals.min())) & (cuts <= domain.ub)]
         count = cuts.size + 1
 
