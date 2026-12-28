@@ -574,7 +574,7 @@ class RoundedPushedForwardDistribution(NoDensityMixin, PushedForwardDistribution
             0.0,
             self.dist.pmf(upper),
         )
-        valid = self.domain.check_decimals(y, indices) if hasattr(self.domain, 'check_decimals') else y == canonical
+        valid = y == canonical
         lower, upper = getattr(self.domain, '_index_bounds', (self.domain.lb, self.domain.ub))
         valid &= (indices >= lower) & (indices <= upper)
         mass = np.where(valid, mass, 0.0)
@@ -586,7 +586,7 @@ class RoundedPushedForwardDistribution(NoDensityMixin, PushedForwardDistribution
         transformation = self.transformation
         to_indices = getattr(domain, '_to_indices', np.asarray)
 
-        # Last output lattice point at or below the query, allowing its tolerance.
+        # Last output lattice point at or below the query.
         safe_y = np.where(np.isfinite(y), y, 0.0)
         if isinstance(domain, d.FixedPointColumn):
             indices = domain._floor_indices(safe_y)
@@ -613,7 +613,10 @@ class RoundedPushedForwardDistribution(NoDensityMixin, PushedForwardDistribution
             np.nextafter(1.0, 0.0),
         )
         candidate = self.transformation(self.dist.ppf(q_eval))
-        previous = candidate - self._precision
+        if isinstance(self.domain, d.FixedPointColumn):
+            previous = self.domain._from_indexes(self.domain._to_indices(candidate) - 1)
+        else:
+            previous = candidate - self._precision
         value = np.where(self.cdf(previous) >= q, previous, candidate)
         lower = self.transformation(self.dist.ppf(0.0))
         upper = self.transformation(self.dist.ppf(1.0))
@@ -637,7 +640,7 @@ class AtomicScaledPushedForwardDistribution(
         indices = self.domain._to_indices(y)
         mass = self.dist.pmf(np.asarray(indices, dtype=float))
         lower, upper = self.domain._index_bounds
-        valid = self.domain.check_decimals(y, indices) & (indices >= lower) & (indices <= upper)
+        valid = (y == self.domain._from_indexes(indices)) & (indices >= lower) & (indices <= upper)
         mass = np.where(valid, mass, 0.0)
         return np.where(np.isnan(y), np.nan, mass)
 

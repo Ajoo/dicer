@@ -271,7 +271,7 @@ def test_rounded_cdf_midpoint_atoms_between_grid_points_and_batched_queries(digi
     else:
         tolerance = rounded.domain.rtol * step + rounded.domain.atol
         np.testing.assert_allclose(
-            rounded.cdf(np.array([[-.5], [.5]]) * tolerance), [[.6, .9], [.6, .9]],
+            rounded.cdf(np.array([[-.5], [.5]]) * tolerance), [[.1, .4], [.6, .9]],
         )
 
 

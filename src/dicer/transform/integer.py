@@ -274,6 +274,10 @@ class DiscreteInverseDigitize(FiberInverseDigitize):
     def codes_for_values(self, values):
         return np.searchsorted(self.bins[1:-1], values, side='right')
 
+    def neighboring_values(self, values):
+        return (np.maximum(values - 1, self.output_domain.lb),
+                np.minimum(values + 1, self.output_domain.ub))
+
     @staticmethod
     def _integer_distribution(distribution):
         distribution = as_distribution(distribution)
@@ -398,9 +402,7 @@ class DiscreteDigitizeReconstruction(NoDensityMixin, PushedForwardDistribution):
             local_q = (q - self.dist.cdf(codes - 1)) / self.dist.pmf(codes)
         local_q = np.where(q == 1, 1., np.clip(local_q, 0., 1.))
         result = self._evaluate('ppf', codes, local_q)
-        domain = self.domain
-        previous = np.maximum(result - domain.precision, domain.lb)
-        following = np.minimum(result + domain.precision, domain.ub)
+        previous, following = self.transformation.neighboring_values(result)
         result = np.where((q > 0) & (self.cdf(previous) >= q), previous, result)
         result = np.where(self.cdf(result) < q, following, result)
         return np.where(valid, result, np.nan)

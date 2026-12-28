@@ -407,8 +407,9 @@ def test_fixed_point_shares_integer_dequantization(digits, bounded):
                                    np.arange(-3.5, 6)*h)
         continuous = as_distribution(uniform(output.lb, output.ub-output.lb))
         atomic = transform.inverse.pushforward_distribution(continuous)
-        np.testing.assert_allclose(atomic.pmf(np.arange(-3, 6)*h), 1/9)
-        np.testing.assert_allclose(atomic.cdf(np.arange(-3, 6)*h), np.arange(1, 10)/9)
+        grid = source._from_indexes(np.arange(-3, 6))
+        np.testing.assert_allclose(atomic.pmf(grid), 1/9)
+        np.testing.assert_allclose(atomic.cdf(grid), np.arange(1, 10)/9)
 
 
 def test_shared_dequantization_custom_bounds():

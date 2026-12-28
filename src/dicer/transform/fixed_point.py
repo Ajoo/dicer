@@ -51,7 +51,7 @@ class UniformGrid(DiscreteOrderedDistribution):
 
     def pmf(self, x):
         index = self.domain._to_indices(x)
-        valid = self.domain.check_decimals(x, index) & (index >= self.first) & (index <= self.last)
+        valid = (x == self.domain._from_indexes(index)) & (index >= self.first) & (index <= self.last)
         return np.where(np.isnan(x), np.nan, np.where(valid, 1 / self.count, 0.))
 
     def cdf(self, x):
@@ -143,3 +143,9 @@ class FixedPointInverseDigitize(FiberInverseDigitize):
 
     def codes_for_values(self, values):
         return self.inverse.apply(values)
+
+    def neighboring_values(self, values):
+        indices = self.output_domain._to_indices(values)
+        lower, upper = self.output_domain._index_bounds
+        return (self.output_domain._from_indexes(np.maximum(indices - 1, lower)),
+                self.output_domain._from_indexes(np.minimum(indices + 1, upper)))
