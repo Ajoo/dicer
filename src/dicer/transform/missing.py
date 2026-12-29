@@ -132,6 +132,26 @@ def lift_transformation(transformation, input_domain):
     return lifted
 
 
+class _ObservedFillInverse(Transformation):
+    """Reconstruct imputed values as observed values."""
+
+    is_deterministic: ClassVar[bool] = True
+    is_lossy: ClassVar[bool] = False
+
+    @property
+    def output_domain(self):
+        return self.inverse.input_domain
+
+    def apply(self, values, random_state=None):
+        return values
+
+    def pushforward_distribution(self, distribution):
+        return distribution
+
+    def pullback_distribution(self, distribution):
+        return distribution
+
+
 @dataclass
 class FillMissing(Transformation):
     """Replace missing values with one supplied observed value."""
@@ -148,6 +168,12 @@ class FillMissing(Transformation):
             or self.input_domain.missing_mask([self.fill_value])[0]
         ):
             raise ValueError('The fill value must not be missing.')
+        try:
+            self.input_domain.observed.validate(self.fill_value)
+        except (TypeError, ValueError):
+            pass
+        else:
+            self.with_inverse(_ObservedFillInverse(self.output_domain))
 
     def apply(self, values, random_state=None):
         return replace_missing(
@@ -163,6 +189,11 @@ class FillMissing(Transformation):
 
     def pullback_distribution(self, distribution, **options):
         """Return the unchanged distribution over observed output values."""
+        if self.inverse is None:
+            raise NotImplementedError(
+                'FillMissing cannot pull back distributions when the fill value '
+                'extends the observed input domain.'
+            )
         return distribution
 
     @property
@@ -171,8 +202,23 @@ class FillMissing(Transformation):
 
     def restrict_output_domain(self, output_domain):
         output_domain.validate(self.fill_value)
+        observed = self.input_domain.observed
+        if isinstance(observed, domain.OrderedColumn) and isinstance(output_domain, domain.OrderedColumn):
+            lower = max(observed.lb, output_domain.lb)
+            upper = min(observed.ub, output_domain.ub)
+            if lower > upper:
+                raise NotImplementedError('Cannot represent a domain with only missing values.')
+            observed = observed.with_new_bounds(lower, upper)
+        elif isinstance(observed, domain.FiniteColumn) and isinstance(output_domain, domain.FiniteColumn):
+            excluded = [value for value in observed.values if output_domain.index(value) < 0]
+            if len(excluded) == observed.cardinality:
+                raise NotImplementedError('Cannot represent a domain with only missing values.')
+            for value in excluded:
+                observed = observed.without_value(value)
+        else:
+            observed = output_domain
         input_domain = with_missing(
-            output_domain,
+            observed,
             self.input_domain.missing_value,
         )
         return FillMissing(input_domain, self.fill_value)

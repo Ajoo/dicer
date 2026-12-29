@@ -705,3 +705,74 @@ def test_fill_missing_distribution_transport_is_identity_on_observed_values():
 
     assert transformation.pushforward_distribution(distribution) is distribution
     assert transformation.pullback_distribution(distribution) is distribution
+
+    inverse = transformation.inverse
+    assert inverse is not None
+    assert inverse.inverse is transformation
+    assert inverse.output_domain == transformation.input_domain
+    np.testing.assert_array_equal(inverse([0, 2]), [0, 2])
+    assert inverse.conditional(0).pmf(0) == 1
+    assert inverse.pushforward_distribution(distribution) is distribution
+
+
+def test_categorical_fill_inverse_returns_observed_values():
+    input_domain = d.PandasCategoricalColumn(pd.CategoricalDtype(['a', 'b']))
+    transformation = FillMissing(input_domain, 'a')
+    values = pd.Categorical(['a', 'b'], dtype=input_domain.dtype)
+    inverse = transformation.inverse
+    assert inverse is not None
+    assert inverse.output_domain == input_domain
+    assert inverse(values) is values
+    assert inverse.conditional('a').pmf('a') == 1
+
+
+@pytest.mark.parametrize('categorical', [False, True])
+def test_fill_missing_extending_observed_domain_has_no_inverse_or_pullback(categorical):
+    if categorical:
+        input_domain = d.PandasCategoricalColumn(pd.CategoricalDtype(['a', 'b']))
+        fill_value = 'unknown'
+        distribution = Delta(input_domain.observed, 'a')
+    else:
+        input_domain = with_missing(d.IntegerColumn(1, 3), -1)
+        fill_value = 0
+        distribution = Delta(input_domain.observed, 2)
+
+    transformation = FillMissing(input_domain, fill_value)
+    assert transformation.inverse is None
+    assert transformation.pushforward_distribution(distribution) is distribution
+    with pytest.raises(NotImplementedError, match='extends the observed input domain'):
+        transformation.pullback_distribution(distribution)
+
+
+def test_fill_missing_with_in_domain_value_composes_an_inverse():
+    input_domain = with_missing(d.IntegerColumn(0, 4), -1)
+    fit = (ColumnTracker(input_domain, np.array([0, -1, 4]))
+           .transform.fill_missing(2).transform.digitize([2]).finish())
+    transformation = fit.transformation
+    inverse = transformation.inverse
+    assert inverse is not None
+    assert inverse.output_domain == input_domain
+    codes = np.array([0, 1, 1, 0])
+    values = inverse(codes, random_state=0)
+    np.testing.assert_array_equal(transformation(values), codes)
+    assert inverse.conditional(0).pmf(0) == pytest.approx(.5)
+
+
+def test_restricting_fill_missing_keeps_original_observed_bounds():
+    original = FillMissing(with_missing(d.IntegerColumn(1, 3), -10), -2)
+    restricted = original.restrict_output_domain(d.IntegerColumn(-2, 2))
+    assert restricted.input_domain.observed == d.IntegerColumn(1, 2)
+    assert restricted.output_domain == d.IntegerColumn(-2, 2)
+    assert restricted.inverse is None
+    with pytest.raises(NotImplementedError, match='extends the observed input domain'):
+        restricted.pullback_distribution(Delta(d.IntegerColumn(-2, 2), 1))
+
+
+def test_restricting_fill_missing_keeps_original_categories():
+    original = FillMissing(d.PandasCategoricalColumn(pd.CategoricalDtype(['a', 'b'])), 'unknown')
+    restricted = original.restrict_output_domain(
+        d.PandasCategoricalColumn(pd.CategoricalDtype(['a', 'unknown']), nullable=False)
+    )
+    assert restricted.input_domain.values.tolist() == ['a']
+    assert restricted.output_domain.values.tolist() == ['a', 'unknown']
+    assert restricted.inverse is None
